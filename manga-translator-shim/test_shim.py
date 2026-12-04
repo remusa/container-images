@@ -196,6 +196,69 @@ class TestOnlyIfCached(unittest.TestCase):
         self.assertEqual(shim.cache_key(b'page', shim.effective_config({})),
                          shim.cache_key(b'page', shim.DEFAULT_CONFIG))
 
+class TestLegacyFallback(unittest.TestCase):
+    """Swapping the translator must not strand the pages the previous one translated.
+
+    cache_key() hashes the config together with the image, and the store holds only finished pages -
+    never the source bytes - so old entries cannot be re-keyed, only re-served. LEGACY_CONFIGS is
+    that re-serving: 5468 pages / 584 MB (backed up to /mnt/backup/manga-translator-cache-20261126)
+    stay readable after DEFAULT_CONFIG moved from sugoi to qwen2_big.
+
+    X-Translate-Fallback: 0 is the escape from it. Without that header a new translator could never
+    be exercised on the pages that already exist, which is precisely where it needs comparing.
+    """
+
+    NEW = {'translator': {'translator': 'qwen2_big', 'target_lang': 'ENG'}}
+    OLD = CFG_ENG  # sugoi - the legacy config in shim.LEGACY_CONFIGS
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='mt-legacy-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.addCleanup(setattr, shim, 'CACHE_DIR', shim.CACHE_DIR)
+        shim.CACHE_DIR = self.dir
+        # one page the old model translated, stored under the old config's key
+        shim.write_cache(shim.cache_path(shim.cache_key(b'page', self.OLD)), _png_bytes(60, 90))
+        self.client = TestClient(shim.app)
+
+    def _ask(self, fallback=None):
+        headers = {'X-Translate-Only-If-Cached': '1'}
+        if fallback is not None:
+            headers['X-Translate-Fallback'] = fallback
+        return self.client.post('/translate',
+                                files={'image': ('page.png', b'page', 'image/png')},
+                                data={'config': json.dumps(self.NEW)},
+                                headers=headers)
+
+    def test_the_old_models_page_is_still_served(self):
+        hit, src = shim.read_entry_for(b'page', self.NEW)
+        self.assertIsNotNone(hit, 'the legacy entry was orphaned by the translator swap')
+        self.assertEqual(shim.translator_of(src), 'sugoi')
+
+    def test_the_new_config_wins_when_both_exist(self):
+        shim.write_cache(shim.cache_path(shim.cache_key(b'page', self.NEW)), _png_bytes(61, 91))
+        hit, src = shim.read_entry_for(b'page', self.NEW)
+        self.assertEqual(shim.translator_of(src), 'qwen2_big')
+        self.assertEqual(PILImage.open(io.BytesIO(hit)).size, (61, 91))
+
+    def test_fallback_off_reports_a_miss(self):
+        self.assertIsNone(shim.read_entry_for(b'page', self.NEW, allow_legacy=False)[0])
+
+    def test_the_page_is_attributed_to_the_model_that_produced_it(self):
+        r = self._ask()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.headers['x-translate-cache'], 'hit')
+        self.assertEqual(r.headers['x-translate-translator'], 'sugoi')
+
+    def test_the_header_forces_the_current_model(self):
+        r = self._ask(fallback='0')
+        self.assertEqual(r.status_code, 204, 'fallback: 0 must not answer from the old config')
+
+    def test_an_advertised_legacy_config_is_kept_in_sync_with_the_default(self):
+        # A legacy entry for the config that is now the default would be dead weight, and would
+        # also make the dedup in candidate_configs() the only thing preventing a double lookup.
+        for legacy in shim.LEGACY_CONFIGS:
+            self.assertNotEqual(legacy, shim.DEFAULT_CONFIG)
+
 
 def _png_bytes(w, h, colour=(210, 210, 210)):
     """A real PNG, because the store re-encodes and needs something PIL can open."""
@@ -946,7 +1009,7 @@ class TestQueue(unittest.TestCase):
         shim._queue_cache_dir = None
         self._orig_run = shim.run
 
-        async def fake_run(image_bytes, cfg):
+        async def fake_run(image_bytes, cfg, allow_legacy=True):
             await asyncio.sleep(0.05)
             return b'out', False
 

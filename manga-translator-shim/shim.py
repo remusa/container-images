@@ -162,7 +162,9 @@ async def _process_queue_item(key: str) -> None:
         with open(cfg_path) as fh:
             cfg = json.load(fh)
         cfg = effective_config(cfg)
-        await run(image_bytes, cfg)
+        # No legacy fallback here: a queued item is a request to translate the page with THIS
+        # config, so answering it from an older model's entry would silently discard the job.
+        await run(image_bytes, cfg, allow_legacy=False)
         _done_count += 1
     except Exception as exc:  # noqa: BLE001
         _failed_count += 1
@@ -203,7 +205,13 @@ def scan_queue() -> None:
 scan_queue_dir = _scan_queue_dir
 
 DATA_URL = re.compile(r"^data:[^;]+;base64,(.*)$", re.S)
-DEFAULT_CONFIG = {"translator": {"translator": "sugoi", "target_lang": "ENG"}}
+# The translator a request gets when it names no config of its own.
+#
+# Was sugoi (v4.0), an offline JP->EN model that costs 0.37 s per 60 lines on the GPU. It is fast
+# and specialised, but it sees one text line at a time and is old; Qwen2-7B-Instruct is the
+# biggest LLM translator this image carries offline. Changing this re-keys every stored page, so
+# LEGACY_CONFIGS below keeps the sugoi entries servable.
+DEFAULT_CONFIG = {"translator": {"translator": "qwen2_big", "target_lang": "ENG"}}
 
 # Token for the write endpoint. UNSET MEANS OFF: a store that anything on the LAN can write is a
 # store the reader cannot trust, and this one is fed from another host (a GPU batch job), so it
@@ -332,30 +340,80 @@ def read_entry(key: str) -> bytes | None:
             return hit
     return None
 
+# Configs whose stored pages are still served after DEFAULT_CONFIG moves on.
+#
+# WHY: cache_key() hashes the config together with the image, so changing the translator re-keys
+# every entry in the store - and the store holds only finished pages, never the source bytes, so
+# the old entries cannot be re-keyed. Without this list a model change orphans all of them: 5468
+# pages / 584 MB on disk, minutes of translation each, unreachable while occupying the pool.
+# A hit under the requested config always wins; these are only a fallback.
+LEGACY_CONFIGS: list[dict] = [
+    {"translator": {"translator": "sugoi", "target_lang": "ENG"}},
+]
 
-async def run(image_bytes: bytes, cfg: dict) -> tuple[bytes, bool]:
-    """Returns (png, served_from_cache)."""
+def candidate_configs(cfg: dict, allow_legacy: bool = True) -> list[dict]:
+    """Configs to try, in order: the one asked for, then the legacy ones (deduplicated)."""
+    out = [cfg]
+    if allow_legacy:
+        seen = {json.dumps(cfg, sort_keys=True)}
+        for legacy in LEGACY_CONFIGS:
+            sig = json.dumps(legacy, sort_keys=True)
+            if sig not in seen:
+                seen.add(sig)
+                out.append(legacy)
+    return out
+
+def read_entry_for(image_bytes: bytes, cfg: dict, allow_legacy: bool = True) -> tuple[bytes | None, dict]:
+    """Store lookup for a request. Returns (page bytes or None, config that produced them).
+
+    The second value is what makes a served page attributable: sugoi and its replacement differ
+    only in the config, which is invisible in the bytes, so without it a fallback hit is
+    indistinguishable from a hit under the current model.
+    """
+    for cand in candidate_configs(cfg, allow_legacy):
+        hit = read_entry(cache_key(image_bytes, cand))
+        if hit is not None:
+            return hit, cand
+    return None, cfg
+
+def translator_of(cfg: dict) -> str:
+    """Name of the translator a config selects, for the X-Translate-Translator header."""
+    return (cfg.get('translator') or {}).get('translator') or ''
+
+def legacy_fallback_allowed(request: Request) -> bool:
+    """Whether this request may be answered from a legacy config's pages.
+
+    X-Translate-Fallback: 0 turns it off, and that is the only way to exercise a new translator on
+    pages that already exist - otherwise every stored page keeps answering with the old model, and
+    the change cannot be compared on the pages it was meant to improve.
+    """
+    val = (request.headers.get("x-translate-fallback") or "").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+async def run(image_bytes: bytes, cfg: dict, allow_legacy: bool = True) -> tuple[bytes, bool, dict]:
+    """Returns (png, served_from_cache, config_that_produced_it)."""
     cfg = effective_config(cfg)
     key = cache_key(image_bytes, cfg)
     path = cache_path(key)
-    hit = read_entry(key)
+    hit, src = read_entry_for(image_bytes, cfg, allow_legacy)
     if hit is not None:
-        return hit, True
+        return hit, True, src
     config = Config(**cfg)
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     async with _lock:
         # Re-check under the lock. The fast path above runs before either of two clicks on an
         # uncached page has queued, so without this both would pay the full translation - the
         # expensive case, and exactly what a double-click produces.
-        hit = read_entry(key)
+        hit, src = read_entry_for(image_bytes, cfg, allow_legacy)
         if hit is not None:
-            return hit, True
+            return hit, True, src
         ctx = await get_translator().translate(image, config)
         out = io.BytesIO()
         ctx.result.save(out, format="PNG")
         png = out.getvalue()
         write_cache(path, png)
-    return png, False
+    return png, False, cfg
 
 
 class GpuUnavailable(Exception):
@@ -939,11 +997,12 @@ async def translate_with_form(request: Request):
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=400)
     try:
-        png, cached = await run(image_bytes, cfg)
+        png, cached, src = await run(image_bytes, cfg, legacy_fallback_allowed(request))
     except Exception as exc:  # noqa: BLE001 - surface the reason to the caller
         return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
     return Response(content=png, media_type=media_type(png),
-                    headers={"X-Translate-Cache": "hit" if cached else "miss"})
+                    headers={"X-Translate-Cache": "hit" if cached else "miss",
+                             "X-Translate-Translator": translator_of(src)})
 
 
 def frame(kind: int, payload: bytes) -> bytes:
@@ -967,8 +1026,10 @@ async def translate_stream(request: Request):
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=400)
 
+    allow_legacy = legacy_fallback_allowed(request)
+
     async def gen():
-        hit = read_entry(cache_key(image_bytes, effective_config(cfg)))
+        hit, _src = read_entry_for(image_bytes, effective_config(cfg), allow_legacy)
         if hit is not None:
             yield frame(1, b"cached")
             yield frame(0, as_png(hit))
@@ -977,7 +1038,7 @@ async def translate_stream(request: Request):
         yield frame(3, b"0")
         yield frame(1, b"translating")
         try:
-            png, _ = await run(image_bytes, cfg)
+            png, _, _src = await run(image_bytes, cfg, allow_legacy)
         except Exception as exc:  # noqa: BLE001
             yield frame(2, f"{type(exc).__name__}: {exc}".encode())
             return
@@ -997,22 +1058,25 @@ async def translate(request: Request):
     # page the cache no longer holds, start a ~70 s translation the user never requested; a reload is
     # not consent. 204 means "not cached", which the reader treats as "leave the original".
     only_cached = (request.headers.get("x-translate-only-if-cached") or "").lower() in ("1", "true", "yes")
+    allow_legacy = legacy_fallback_allowed(request)
     try:
         image_bytes, cfg = await read_image_and_config(request)
         if only_cached:
-            hit = read_entry(cache_key(image_bytes, effective_config(cfg)))
+            hit, src = read_entry_for(image_bytes, effective_config(cfg), allow_legacy)
             if hit is None:
                 return Response(status_code=204, headers={"X-Translate-Cache": "miss"})
             return Response(content=hit, media_type=media_type(hit),
-                            headers={"X-Translate-Cache": "hit"})
-        png, cached = await run(image_bytes, cfg)
+                            headers={"X-Translate-Cache": "hit",
+                                     "X-Translate-Translator": translator_of(src)})
+        png, cached, src = await run(image_bytes, cfg, allow_legacy)
         # The reader cannot otherwise tell a 0.4 s cache hit from a 78 s translation - the button
         # looks identical either way, which is exactly how "it translated again" gets reported when
         # nothing was translated. Same-origin through Caddy, so the header is readable without CORS.
         # A freshly translated page is PNG; a cached one may be WebP (or PNG from before the encode
         # change), so the type comes from the bytes in both cases.
         return Response(content=png, media_type=media_type(png),
-                        headers={"X-Translate-Cache": "hit" if cached else "miss"})
+                        headers={"X-Translate-Cache": "hit" if cached else "miss",
+                                 "X-Translate-Translator": translator_of(src)})
     except Exception as exc:  # noqa: BLE001 - surface the reason to the caller
         return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
 
