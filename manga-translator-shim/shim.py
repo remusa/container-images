@@ -447,12 +447,55 @@ async def translator_reachable(cfg: dict) -> bool:
                 await asyncio.sleep(LLM_WAKE_WAIT)
     return False
 
-async def _translate_page(image: Image.Image, cfg: dict) -> bytes:
-    """One translation with one config, returned as PNG bytes."""
-    ctx = await get_translator().translate(image, Config(**cfg))
+def _ensure_idle_unload_task(translator) -> None:
+    """Keep upstream's idle-unload job on the SERVING loop (see _translate_page).
+
+    `MangaTranslator._translate` starts that job with `asyncio.create_task` on whichever loop it
+    happens to run on. When the page is moved to a worker thread (its own loop, closed when the
+    thread returns) the task would start there and die there - and because `_detector_cleanup_task`
+    is then not None, translate() never starts another. The job is the `models_ttl` release, so the
+    symptom would be silent: models never idle-unload, and the GPU peer never gets its VRAM back.
+    Starting it here means translate() finds one already running and leaves it alone.
+    """
+    task = getattr(translator, '_detector_cleanup_task', None)
+    if task is not None and not task.done():
+        return
+    job = getattr(translator, '_detector_cleanup_job', None)
+    if job is None:  # a stand-in translator (tests, the GPU peer's fakes) need not have one
+        return
+    try:
+        translator._detector_cleanup_task = asyncio.create_task(job())
+    except Exception:  # noqa: BLE001 - housekeeping must never be the reason a page fails
+        pass
+
+def _translate_blocking(image: Image.Image, cfg: dict) -> bytes:
+    """The whole page on a plain thread, loop and all - see _translate_page.
+
+    `asyncio.run` here is upstream's own usage (its CLI does exactly this), and it is what makes an
+    `async def` translate() callable from a thread. The PNG encode stays on this thread too: it is
+    CPU work, and handing it back to the event loop would just move the stall.
+    """
+    ctx = asyncio.run(get_translator().translate(image, Config(**cfg)))
     out = io.BytesIO()
     ctx.result.save(out, format="PNG")
     return out.getvalue()
+
+async def _translate_page(image: Image.Image, cfg: dict) -> bytes:
+    """One translation with one config, returned as PNG bytes.
+
+    Runs on a worker thread, never on the event loop. Upstream's translate() is `async def`, but
+    every await inside it lands on a helper whose body is torch/ONNX work with no suspension
+    point, so awaiting it inline parks the loop for the whole page: measured 2026-12-04, /health
+    and /translate/queue/status both timed out (curl 28) for minutes while a page was in flight,
+    which reads as "the shim is down" at exactly the moment it is working (card #536).
+
+    Concurrency is unchanged - run() holds _lock around this - so the thread buys no parallelism,
+    only a loop that can still answer. The one piece of loop state that escapes is upstream's
+    idle-unload job; _ensure_idle_unload_task keeps it where it belongs.
+    """
+    translator = get_translator()
+    _ensure_idle_unload_task(translator)
+    return await asyncio.to_thread(_translate_blocking, image, cfg)
 
 async def run(image_bytes: bytes, cfg: dict, allow_legacy: bool = True) -> tuple[bytes, bool, dict]:
     """Returns (png, served_from_cache, config_that_produced_it).

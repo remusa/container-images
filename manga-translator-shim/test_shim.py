@@ -1064,6 +1064,95 @@ class TestModelUnload(unittest.TestCase):
         self.assertIn('no models', r.json()['note'])
 
 
+class TestBusyEventLoop(unittest.TestCase):
+    """A page in flight must not silence the rest of the app (card #536).
+
+    The real translator's translate() is `async def`, but every await inside it lands on a helper
+    whose body is torch/ONNX work with no suspension point - so awaiting it inline parks the event
+    loop for the whole page. Measured 2026-12-04: /health and /translate/queue/status both timed out
+    (curl 28) for minutes while the log showed normal per-page progress. The fake below has that
+    exact shape (a synchronous sleep inside the coroutine body), so it fails on that code and
+    passes once the page is moved off the loop.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='mt-busy-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for name in ('CACHE_DIR', 'QUEUE_DIR', 'get_translator', '_queue_cache_dir'):
+            self.addCleanup(setattr, shim, name, getattr(shim, name, None))
+        shim.CACHE_DIR = self.dir
+        shim.QUEUE_DIR = os.path.join(self.dir, 'queue')
+        shim._queue_cache_dir = None
+        self.page = _png_bytes(20, 30)  # a real image: the miss path opens it to translate
+
+    class SlowTranslator:
+        """Upstream's shape: async signature, blocking body, and the idle-unload job it starts."""
+
+        def __init__(self, seconds=0.6):
+            self.seconds = seconds
+            self._model_usage_timestamps = {('translation', 'sugoi'): 1.0}
+            self._detector_cleanup_task = None
+
+        async def _detector_cleanup_job(self):
+            while True:          # upstream's models_ttl loop; only its ALIVENESS matters here
+                await asyncio.sleep(0.05)
+
+        async def translate(_self, image, config):
+            # exactly what upstream's _translate does first: start the idle-unload job on the loop
+            # translate() happens to be running on.
+            if _self._detector_cleanup_task is None:
+                _self._detector_cleanup_task = asyncio.create_task(
+                    _self._detector_cleanup_job())
+            time.sleep(_self.seconds)  # the torch work: no await point, so the loop cannot switch
+
+            class Ctx:
+                result = PILImage.new('RGB', (40, 60), (10, 20, 30))
+
+            return Ctx()
+
+    def test_health_and_queue_status_answer_while_a_page_is_translating(self):
+        slow = self.SlowTranslator()
+        shim.get_translator = lambda: slow
+
+        async def probe():
+            page = asyncio.ensure_future(shim.run(self.page, CFG_ENG, allow_legacy=False))
+            await asyncio.sleep(0.05)  # let it get into the blocking body
+            started = time.monotonic()
+            res = await asyncio.wait_for(shim.health(), 2)      # what every client asks first
+            status = await asyncio.wait_for(shim.queue_status(), 2)  # #499's queue visibility
+            elapsed = time.monotonic() - started
+            self.assertTrue(res['ok'])
+            self.assertEqual(status['in_progress'], None)  # no queued item: the page came direct
+            self.assertLess(elapsed, 0.3, 'a page in flight silenced the app for %.2fs' % elapsed)
+            # The measurement above is only meaningful if the page was STILL running: on the old
+            # code this sleep(0.05) itself waited out the whole translation, so health was fast.
+            self.assertFalse(page.done(), 'the answers only arrived after the page had finished')
+            png, cached, _ = await page         # ...and the page still finishes
+            self.assertFalse(cached)
+            self.assertEqual(PILImage.open(io.BytesIO(png)).size, (40, 60))
+
+        asyncio.run(probe())
+
+    def test_the_idle_unload_job_stays_on_the_serving_loop(self):
+        """Upstream starts that job with asyncio.create_task on whichever loop translate() runs on.
+
+        Moving the page to a thread must not hand the job a loop that dies with the thread: it is
+        the models_ttl release, and on the GPU peer it is what gives VRAM back to the gaming PC.
+        """
+        slow = self.SlowTranslator(seconds=0)
+        shim.get_translator = lambda: slow
+
+        async def probe():
+            await shim.run(self.page, CFG_ENG, allow_legacy=False)
+            task = slow._detector_cleanup_task
+            self.assertIsNotNone(task, 'the idle-unload job must be running')
+            self.assertIs(task.get_loop(), asyncio.get_running_loop(),
+                          'the idle-unload job was left on the worker thread\'s loop')
+            task.cancel()
+
+        asyncio.run(probe())
+
+
 class TestQueue(unittest.TestCase):
     """Async, disk-persisted translation queue.
 
