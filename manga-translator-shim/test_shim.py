@@ -254,9 +254,11 @@ class TestLegacyFallback(unittest.TestCase):
         self.assertEqual(r.status_code, 204, 'fallback: 0 must not answer from the old config')
 
     def test_a_legacy_config_equal_to_the_request_is_not_looked_up_twice(self):
-        # The list is inert while the default is still the config it names, and dedup is what keeps
-        # that from costing a second cache stat per page.
-        self.assertEqual(len(shim.candidate_configs(shim.DEFAULT_CONFIG)), 1)
+        # Dedup is what stops the inert list from costing a second cache stat per page. Asserted
+        # against the legacy config itself, not DEFAULT_CONFIG: the default now moves with
+        # MT_TRANSLATOR, so asking "is the default still sugoi?" only tested the deployment.
+        legacy = shim.LEGACY_CONFIGS[0] if shim.LEGACY_CONFIGS else CFG_ENG
+        self.assertEqual(len(shim.candidate_configs(legacy)), 1)
         self.assertEqual(len(shim.candidate_configs(self.NEW)), 2)
 
 
@@ -616,6 +618,9 @@ class TestPrewarm(unittest.TestCase):
             self.addCleanup(setattr, shim, name, getattr(shim, name))
         shim.CACHE_DIR = self.dir
         shim.GPU_URL = 'http://gpu.test:8091'
+        # A real PNG: /prewarm decodes the page before it hands it to the peer, so the old
+        # b'page bytes' fixture now fails with 400 "cannot identify image file".
+        self.page = _png_bytes(20, 30)
         self.client = TestClient(shim.app)
 
     def _stub_gpu(self, page=None, exc=None):
@@ -628,7 +633,7 @@ class TestPrewarm(unittest.TestCase):
 
     def _prewarm(self):
         return self.client.post('/prewarm',
-                                files={'image': ('p.png', b'page bytes', 'image/png')},
+                                files={'image': ('p.png', self.page, 'image/png')},
                                 data={'config': json.dumps(CFG_ENG)})
 
     def test_a_gpu_page_is_returned_and_stored_under_the_translate_key(self):
@@ -641,7 +646,7 @@ class TestPrewarm(unittest.TestCase):
         # the point: no GPU, no model, and /translate still serves it
         shim.GPU_URL = ''
         hit = self.client.post('/translate',
-                               files={'image': ('p.png', b'page bytes', 'image/png')},
+                               files={'image': ('p.png', self.page, 'image/png')},
                                data={'config': json.dumps(CFG_ENG)},
                                headers={'X-Translate-Only-If-Cached': '1'})
         self.assertEqual(hit.status_code, 200)
@@ -673,7 +678,7 @@ class TestPrewarm(unittest.TestCase):
         self._stub_gpu()
         self.assertEqual(self._prewarm().status_code, 200)
         other = self.client.post('/prewarm',
-                                 files={'image': ('p.png', b'page bytes', 'image/png')},
+                                 files={'image': ('p.png', self.page, 'image/png')},
                                  data={'config': json.dumps({'translator': {'translator': 'sugoi',
                                                                            'target_lang': 'ESP'}})})
         self.assertEqual(other.status_code, 200)
