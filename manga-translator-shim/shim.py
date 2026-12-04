@@ -207,11 +207,14 @@ scan_queue_dir = _scan_queue_dir
 DATA_URL = re.compile(r"^data:[^;]+;base64,(.*)$", re.S)
 # The translator a request gets when it names no config of its own.
 #
-# Was sugoi (v4.0), an offline JP->EN model that costs 0.37 s per 60 lines on the GPU. It is fast
-# and specialised, but it sees one text line at a time and is old; Qwen2-7B-Instruct is the
-# biggest LLM translator this image carries offline. Changing this re-keys every stored page, so
-# LEGACY_CONFIGS below keeps the sugoi entries servable.
-DEFAULT_CONFIG = {"translator": {"translator": "qwen2_big", "target_lang": "ENG"}}
+# Still sugoi (v4.0): measured on this host's CPU on 2026-12-04, qwen2 (Qwen2-1.5B) costs
+# 2.4-3.2x sugoi per warm page, and qwen2_big (7B, 4-bit) extrapolates to 10-40 min/page. An LLM
+# translator belongs on a GPU - apollo's llama-server, not this box - so the default only moves
+# when that path lands (docs/plans/apollo-gpu-translation.md).
+#
+# Whatever it becomes, changing it re-keys every stored page (cache_key hashes the config with the
+# image), which is what LEGACY_CONFIGS below exists for.
+DEFAULT_CONFIG = {"translator": {"translator": "sugoi", "target_lang": "ENG"}}
 
 # Token for the write endpoint. UNSET MEANS OFF: a store that anything on the LAN can write is a
 # store the reader cannot trust, and this one is fed from another host (a GPU batch job), so it

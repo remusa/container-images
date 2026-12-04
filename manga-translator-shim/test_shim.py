@@ -253,11 +253,11 @@ class TestLegacyFallback(unittest.TestCase):
         r = self._ask(fallback='0')
         self.assertEqual(r.status_code, 204, 'fallback: 0 must not answer from the old config')
 
-    def test_an_advertised_legacy_config_is_kept_in_sync_with_the_default(self):
-        # A legacy entry for the config that is now the default would be dead weight, and would
-        # also make the dedup in candidate_configs() the only thing preventing a double lookup.
-        for legacy in shim.LEGACY_CONFIGS:
-            self.assertNotEqual(legacy, shim.DEFAULT_CONFIG)
+    def test_a_legacy_config_equal_to_the_request_is_not_looked_up_twice(self):
+        # The list is inert while the default is still the config it names, and dedup is what keeps
+        # that from costing a second cache stat per page.
+        self.assertEqual(len(shim.candidate_configs(shim.DEFAULT_CONFIG)), 1)
+        self.assertEqual(len(shim.candidate_configs(self.NEW)), 2)
 
 
 def _png_bytes(w, h, colour=(210, 210, 210)):
