@@ -260,6 +260,86 @@ class TestLegacyFallback(unittest.TestCase):
         self.assertEqual(len(shim.candidate_configs(self.NEW)), 2)
 
 
+class TestSecondaryFallback(unittest.TestCase):
+    """When the configured translator cannot answer, the page is translated with SECONDARY_CONFIG.
+
+    The real case this exists for: the default becomes an LLM on apollo, apollo sleeps after 30 min,
+    and the reader clicks through a chapter at 02:00. MT's OpenAI client would hold the page (and the
+    translation lock) for up to 999 s before failing, so unreachable is detected first and the page is
+    handed to the translator that always works. The result is stored under the config that produced
+    it, so a sugoi page is never served to a request that asked for the LLM.
+    """
+
+    LLM = {'translator': {'translator': 'custom_openai', 'target_lang': 'ENG'}}
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='mt-secondary-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for name in ('CACHE_DIR', 'get_translator', 'translator_reachable'):
+            self.addCleanup(setattr, shim, name, getattr(shim, name, None))
+        shim.CACHE_DIR = self.dir
+        shim.LLM_WAKE_WAIT = 0          # the wake wait is real time; never sleep in a test
+        self.page = _png_bytes(20, 30)  # a real image: the miss path opens it to translate
+
+    def _fake_translator(self, fail=False):
+        class Ctx:
+            result = PILImage.new('RGB', (40, 60), (10, 20, 30))
+
+        class T:
+            async def translate(_self, image, config):
+                # Only the LLM endpoint dies; the secondary must still work, or the test would be
+                # asserting that a retry with the same broken thing succeeds.
+                if fail and config.translator.translator != 'sugoi':
+                    raise RuntimeError('endpoint died')
+                return Ctx()
+        shim.get_translator = lambda: T()
+
+    def _reachable(self, value):
+        async def probe(cfg):
+            return value
+        shim.translator_reachable = probe
+
+    def test_unreachable_llm_is_translated_by_the_secondary(self):
+        self._fake_translator()
+        self._reachable(False)
+        png, cached, src = asyncio.run(shim.run(self.page, self.LLM))
+        self.assertFalse(cached)
+        self.assertEqual(shim.translator_of(src), 'sugoi')
+        self.assertEqual(PILImage.open(io.BytesIO(png)).size, (40, 60))
+
+    def test_the_result_is_stored_under_the_config_that_produced_it(self):
+        self._fake_translator()
+        self._reachable(False)
+        asyncio.run(shim.run(self.page, self.LLM))
+        # the secondary's key holds it; the LLM's key does not, so a later LLM request re-translates
+        self.assertIsNotNone(shim.read_entry(shim.cache_key(self.page, shim.SECONDARY_CONFIG)))
+        self.assertIsNone(shim.read_entry(shim.cache_key(self.page, self.LLM)))
+
+    def test_a_translator_error_mid_request_falls_back(self):
+        self._fake_translator(fail=True)
+        self._reachable(True)
+        png, cached, src = asyncio.run(shim.run(self.page, self.LLM))
+        self.assertFalse(cached)
+        self.assertEqual(shim.translator_of(src), 'sugoi')
+
+    def test_no_substitution_when_the_caller_opts_out(self):
+        # X-Translate-Fallback: 0 is how an A/B is kept honest: a failure stays a failure. The
+        # translator is made to fail, because an opt-out that never fails proves nothing.
+        self._fake_translator(fail=True)
+        self._reachable(True)
+        with self.assertRaises(Exception):
+            asyncio.run(shim.run(self.page, self.LLM, allow_legacy=False))
+
+    def test_the_reader_sees_which_model_answered(self):
+        self._fake_translator()
+        self._reachable(False)
+        client = TestClient(shim.app)
+        r = client.post('/translate',
+                        files={'image': ('page.png', self.page, 'image/png')},
+                        data={'config': json.dumps(self.LLM)})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.headers['x-translate-translator'], 'sugoi')
+
 def _png_bytes(w, h, colour=(210, 210, 210)):
     """A real PNG, because the store re-encodes and needs something PIL can open."""
     out = io.BytesIO()

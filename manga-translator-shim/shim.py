@@ -207,14 +207,37 @@ scan_queue_dir = _scan_queue_dir
 DATA_URL = re.compile(r"^data:[^;]+;base64,(.*)$", re.S)
 # The translator a request gets when it names no config of its own.
 #
-# Still sugoi (v4.0): measured on this host's CPU on 2026-12-04, qwen2 (Qwen2-1.5B) costs
-# 2.4-3.2x sugoi per warm page, and qwen2_big (7B, 4-bit) extrapolates to 10-40 min/page. An LLM
-# translator belongs on a GPU - apollo's llama-server, not this box - so the default only moves
-# when that path lands (docs/plans/apollo-gpu-translation.md).
+# Env-driven (MT_TRANSLATOR / MT_TARGET_LANG) so switching the model is an LXC rebuild, not an image
+# rebuild: the choice is a deployment decision that depends on whether apollo is awake and fast
+# enough, and it should not sit behind a registry round trip. Rollback is the same edit backwards.
+#
+# Still sugoi by default. Measured on this host's CPU on 2026-12-04: qwen2 (Qwen2-1.5B) costs 2.4-3.8x
+# sugoi per warm page, and qwen2_big (7B, 4-bit) extrapolates to 10-40 min/page, so an LLM belongs on
+# a GPU, not here (docs/plans/apollo-gpu-translation.md).
 #
 # Whatever it becomes, changing it re-keys every stored page (cache_key hashes the config with the
 # image), which is what LEGACY_CONFIGS below exists for.
-DEFAULT_CONFIG = {"translator": {"translator": "sugoi", "target_lang": "ENG"}}
+DEFAULT_CONFIG = {"translator": {"translator": os.environ.get('MT_TRANSLATOR', 'sugoi'),
+                                  "target_lang": os.environ.get('MT_TARGET_LANG', 'ENG')}}
+
+# What a page is translated with when the configured translator cannot answer - apollo asleep, the
+# router out of VRAM, the model evicted. sugoi is always available, since its model ships in the
+# image and runs on the CPU here.
+#
+# WHY this exists at all: the reader is a person clicking through a chapter. Without it, one sleep
+# timer on another machine turns the translate button into a spinner for every page.
+SECONDARY_CONFIG = {"translator": {"translator": os.environ.get('MT_SECONDARY_TRANSLATOR', 'sugoi'),
+                                    "target_lang": os.environ.get('MT_TARGET_LANG', 'ENG')}}
+
+# Probing the remote LLM before translating, because MT's own client is not impatient: its OpenAI
+# translator uses a 999 s timeout with its own retries, so a sleeping apollo would hold the page - and
+# the translation lock - for minutes before anyone learns it is unreachable.
+LLM_BASE = os.environ.get('CUSTOM_OPENAI_API_BASE', '').rstrip('/')
+LLM_PROBE_TIMEOUT = float(os.environ.get('MT_LLM_PROBE_TIMEOUT', '3'))
+# How long to give apollo to come back after a wake packet before giving up on it for this page.
+# BIOS POST plus a Windows boot is ~60-90 s; the reader is waiting, so we do not chase it longer. 0
+# disables the wait (the wake packet is still sent).
+LLM_WAKE_WAIT = float(os.environ.get('MT_LLM_WAKE_WAIT', '45'))
 
 # Token for the write endpoint. UNSET MEANS OFF: a store that anything on the LAN can write is a
 # store the reader cannot trust, and this one is fed from another host (a GPU batch job), so it
@@ -394,15 +417,55 @@ def legacy_fallback_allowed(request: Request) -> bool:
     return val not in ("0", "false", "no", "off")
 
 
+async def translator_reachable(cfg: dict) -> bool:
+    """Whether the configured translator can answer right now.
+
+    Only a remote LLM can be unreachable, so everything else answers True without a probe. For
+    `custom_openai` this asks the endpoint for its model list, wakes apollo once if that fails, and
+    gives it LLM_WAKE_WAIT seconds to come back - then reports honestly, so run() can fall back
+    instead of holding the translation lock through a 999 s client timeout.
+    """
+    if translator_of(cfg) != 'custom_openai':
+        return True
+    if not LLM_BASE:
+        return False
+    for attempt in (0, 1):
+        try:
+            if httpx.get(LLM_BASE + '/models', timeout=LLM_PROBE_TIMEOUT).status_code < 500:
+                return True
+        except httpx.HTTPError:
+            pass
+        except Exception:  # noqa: BLE001 - a probe must never fail the request
+            pass
+        if attempt == 0:
+            if GPU_MAC:
+                try:
+                    send_wake()
+                except Exception:  # noqa: BLE001 - no WoL is not a translation error
+                    pass
+            if LLM_WAKE_WAIT > 0:
+                await asyncio.sleep(LLM_WAKE_WAIT)
+    return False
+
+async def _translate_page(image: Image.Image, cfg: dict) -> bytes:
+    """One translation with one config, returned as PNG bytes."""
+    ctx = await get_translator().translate(image, Config(**cfg))
+    out = io.BytesIO()
+    ctx.result.save(out, format="PNG")
+    return out.getvalue()
+
 async def run(image_bytes: bytes, cfg: dict, allow_legacy: bool = True) -> tuple[bytes, bool, dict]:
-    """Returns (png, served_from_cache, config_that_produced_it)."""
+    """Returns (png, served_from_cache, config_that_produced_it).
+
+    A translator that cannot answer does not fail the page when allow_legacy is set: the page is
+    translated with SECONDARY_CONFIG instead, stored under THAT config's key, and attributed to it.
+    Storing under the key that actually produced the bytes is what stops a sugoi page from being
+    served later to a request that never asked for sugoi.
+    """
     cfg = effective_config(cfg)
-    key = cache_key(image_bytes, cfg)
-    path = cache_path(key)
     hit, src = read_entry_for(image_bytes, cfg, allow_legacy)
     if hit is not None:
         return hit, True, src
-    config = Config(**cfg)
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     async with _lock:
         # Re-check under the lock. The fast path above runs before either of two clicks on an
@@ -411,12 +474,22 @@ async def run(image_bytes: bytes, cfg: dict, allow_legacy: bool = True) -> tuple
         hit, src = read_entry_for(image_bytes, cfg, allow_legacy)
         if hit is not None:
             return hit, True, src
-        ctx = await get_translator().translate(image, config)
-        out = io.BytesIO()
-        ctx.result.save(out, format="PNG")
-        png = out.getvalue()
-        write_cache(path, png)
-    return png, False, cfg
+        used = cfg
+        # Unreachable is not the same as broken: skip straight to the secondary rather than wait for
+        # a timeout, unless the caller asked for no substitution at all.
+        if allow_legacy and not await translator_reachable(cfg):
+            used = SECONDARY_CONFIG
+        try:
+            png = await _translate_page(image, used)
+        except Exception:
+            if not allow_legacy or used == SECONDARY_CONFIG:
+                raise
+            # Translating broke mid-request (model refused the page, endpoint died, auth). One
+            # retry with the always-available translator beats a 500 on a page a person is reading.
+            used = SECONDARY_CONFIG
+            png = await _translate_page(image, used)
+        write_cache(cache_path(cache_key(image_bytes, used)), png)
+    return png, False, used
 
 
 class GpuUnavailable(Exception):
