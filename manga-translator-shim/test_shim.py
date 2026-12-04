@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import tempfile
+import hashlib
 import unittest
 
 import httpx
@@ -58,6 +59,49 @@ class TestCacheKey(unittest.TestCase):
         self.assertEqual(len(key), 64)
         self.assertTrue(all(c in '0123456789abcdef' for c in key))
 
+
+class TestGlossaryCacheKey(unittest.TestCase):
+    """A dictionary is a prompt change, not a new page identity.
+
+    cache_key() hashes the config, so putting gpt_config in the key would re-key all ~7500 stored
+    pages the moment a glossary is switched on: every page would re-translate at ~100 s on first
+    read. The version string makes invalidation something an operator *does*, not something that
+    happens to them.
+    """
+
+    def _key(self, cfg):
+        return shim.cache_key(b'page', cfg)
+
+    def test_a_glossary_does_not_re_key_the_store(self):
+        with_gloss = {'translator': {'translator': 'sugoi', 'target_lang': 'ENG',
+                                     'gpt_config': '/app/result/mt-gpt.yaml'}}
+        self.assertEqual(self._key(CFG_ENG), self._key(with_gloss))
+
+    def _version(self, value):
+        # The module reads the env once at import (like GLOSSARY_PATH), so a test sets the attribute
+        # rather than the environment it was already read from.
+        self.addCleanup(setattr, shim, 'GLOSSARY_VERSION', shim.GLOSSARY_VERSION)
+        shim.GLOSSARY_VERSION = value
+
+    def test_a_glossary_version_does_re_key_the_store(self):
+        # Compared against the key from before the bump, not against a second config: the version is
+        # global, so both sides of a config comparison would carry it and the test would pass while
+        # proving nothing.
+        before = self._key(CFG_ENG)
+        self._version('v2')
+        self.assertNotEqual(before, self._key(CFG_ENG),
+                            'bumping the version must invalidate, or a dictionary edit is invisible')
+
+    def test_an_unset_version_keeps_the_historic_key(self):
+        """No version, no glossary -> the key must equal what the pre-glossary shim computed, byte
+        for byte, or every stored page stops being served by a feature nobody switched on."""
+        historic = hashlib.sha256(b'page' + b'\0'
+                                  + json.dumps(CFG_ENG, sort_keys=True).encode()).hexdigest()
+        self.assertEqual(self._key(CFG_ENG), historic)
+
+    def test_the_version_is_not_lost_when_the_request_carries_no_config(self):
+        self._version('v3')
+        self.assertIn('glossary_version', shim.key_config(shim.effective_config({})))
 
 class TestCacheStore(unittest.TestCase):
     def setUp(self):
@@ -341,6 +385,107 @@ class TestSecondaryFallback(unittest.TestCase):
                         data={'config': json.dumps(self.LLM)})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.headers['x-translate-translator'], 'sugoi')
+
+class TestGlossary(unittest.TestCase):
+    """A name dictionary the translator is told to honour.
+
+    MT's custom_openai translator reads no glossary (its class is ConfigGPT+CommonTranslator, so
+    chatgpt.py's glossary code never runs), but it does read its system prompt from the YAML named by
+    translator.gpt_config. The shim writes that YAML, which is why this feature needs no image patch.
+
+    The gating is the part worth pinning: `gpt_config` is part of the config, cache_key hashes the
+    config with the image, so shipping this must NOT re-key the 7500-odd stored pages. No glossary
+    file -> no gpt_config -> identical keys.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='mt-glossary-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for name in ('GLOSSARY_PATH', 'GPT_CONFIG_PATH', 'DEFAULT_CONFIG'):
+            self.addCleanup(setattr, shim, name, getattr(shim, name, None))
+        shim.GLOSSARY_PATH = ''
+        shim.GPT_CONFIG_PATH = os.path.join(self.dir, 'mt-gpt.yaml')
+
+    def _glossary(self, body):
+        path = os.path.join(self.dir, 'glossary.txt')
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(body)
+        shim.GLOSSARY_PATH = path
+        return path
+
+    def test_no_glossary_configured_changes_nothing(self):
+        # The whole point of the gate: a deployment without a dictionary must be byte-identical to
+        # the one before this feature, or every stored page loses its key for no benefit.
+        self.assertEqual(shim.glossary_config(), {})
+        self.assertNotIn('gpt_config', shim.DEFAULT_CONFIG['translator'])
+
+    def test_an_empty_or_commented_glossary_is_the_same_as_none(self):
+        self._glossary('# only comments\n\n   \n')
+        self.assertEqual(shim.glossary_config(), {})
+
+    def test_entries_are_read_with_either_separator(self):
+        path = self._glossary('猿人\tbeastfolk\nお姉ちゃん: big sister\n# skip me\nbroken line\n')
+        self.assertEqual(shim.load_glossary(path),
+                         [('猿人', 'beastfolk'), ('お姉ちゃん', 'big sister')])
+
+    def test_a_glossary_adds_gpt_config_to_the_translator_config(self):
+        self._glossary('猿人\tbeastfolk\n')
+        cfg = shim.glossary_config()
+        self.assertEqual(cfg, {'gpt_config': shim.GPT_CONFIG_PATH})
+
+    def test_the_written_yaml_lands_where_MT_looks_for_it(self):
+        # ConfigGPT looks the override up at ollama.<CUSTOM_OPENAI_MODEL_CONF>.<key> and falls back to
+        # shallower paths; the conf key must match or the override is invisible.
+        self._glossary('獣人\tbeastfolk\nお姉ちゃん: big sister\n')
+        os.environ['CUSTOM_OPENAI_MODEL_CONF'] = 'qwen35-9b'
+        self.addCleanup(os.environ.pop, 'CUSTOM_OPENAI_MODEL_CONF', None)
+        shim.glossary_config()
+        body = open(shim.GPT_CONFIG_PATH, encoding='utf-8').read()
+        self.assertIn('ollama:', body)
+        self.assertIn('  qwen35-9b:', body)
+        self.assertIn('chat_system_template: |', body)
+        self.assertIn('獣人 -> beastfolk', body)
+        self.assertIn('お姉ちゃん -> big sister', body)
+        self.assertIn('{to_lang}', body, 'MT formats this string, so the placeholder must survive')
+
+    def test_the_glossary_goes_in_the_system_message_not_the_user_prompt(self):
+        # Measured against apollo: the system message is obeyed ("Beastfolk"), the same glossary
+        # embedded in the user prompt is ignored ("Beastkin"). The writer must use the key that
+        # reaches the system message.
+        self._glossary('獣人\tbeastfolk\n')
+        shim.glossary_config()
+        body = open(shim.GPT_CONFIG_PATH, encoding='utf-8').read()
+        self.assertNotIn('prompt_template:', body,
+                         'prompt_template reaches the user message, where the glossary is ignored')
+
+    def test_a_glossary_turns_on_the_prompt_custom_openai_never_sends(self):
+        # _INCLUDE_TEMPLATE = False is a class attribute in MT's custom_openai.py, so the assembled
+        # prompt is the numbered lines only and a glossary would be loaded and ignored. Verified
+        # 2026-12-04: with the flag False the prompt is '<|1|>text', with it True the template leads.
+        from manga_translator.translators.custom_openai import CustomOpenAiTranslator
+        self.addCleanup(setattr, CustomOpenAiTranslator, '_INCLUDE_TEMPLATE',
+                        CustomOpenAiTranslator._INCLUDE_TEMPLATE)
+        CustomOpenAiTranslator._INCLUDE_TEMPLATE = False
+        self._glossary('猿人\tbeastfolk\n')
+        self.assertTrue(shim.glossary_config())
+        self.assertTrue(CustomOpenAiTranslator._INCLUDE_TEMPLATE)
+
+    def test_no_glossary_leaves_the_prompt_flag_alone(self):
+        from manga_translator.translators.custom_openai import CustomOpenAiTranslator
+        self.addCleanup(setattr, CustomOpenAiTranslator, '_INCLUDE_TEMPLATE',
+                        CustomOpenAiTranslator._INCLUDE_TEMPLATE)
+        CustomOpenAiTranslator._INCLUDE_TEMPLATE = False
+        shim.glossary_config()
+        self.assertFalse(CustomOpenAiTranslator._INCLUDE_TEMPLATE,
+                         'a deployment without a glossary must translate exactly as before')
+
+    def test_braces_in_entries_cannot_break_the_format(self):
+        # MT calls .format(to_lang=...) on the template; a stray brace in a glossary entry would
+        # raise KeyError inside the translator on the next page.
+        self._glossary('{weird}\t{also weird}\n')
+        shim.glossary_config()
+        body = open(shim.GPT_CONFIG_PATH, encoding='utf-8').read()
+        self.assertIn('{{weird}} -> {{also weird}}', body)
 
 def _png_bytes(w, h, colour=(210, 210, 210)):
     """A real PNG, because the store re-encodes and needs something PIL can open."""
