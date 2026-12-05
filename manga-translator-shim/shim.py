@@ -536,6 +536,16 @@ def translator_of(cfg: dict) -> str:
     """Name of the translator a config selects, for the X-Translate-Translator header."""
     return (cfg.get('translator') or {}).get('translator') or ''
 
+def _attributed_config(cfg: dict, rendered: str) -> dict:
+    """The config with its translator replaced by the one that actually ran.
+
+    Only the translator name moves. `target_lang` and the rest of the request stay as they were,
+    because they are what the page is FOR even when the model that rendered it was a substitute.
+    """
+    out = json.loads(json.dumps(cfg))
+    out.setdefault('translator', {})['translator'] = rendered
+    return out
+
 def legacy_fallback_allowed(request: Request) -> bool:
     """Whether this request may be answered from a legacy config's pages.
 
@@ -670,12 +680,18 @@ class GpuUnavailable(Exception):
     translation error so /prewarm can answer 503 (try later) instead of 500 (it is broken)."""
 
 
-async def gpu_translate(image_bytes: bytes, cfg: dict) -> bytes:
-    """Translate one page on the GPU peer and return the finished page.
+async def gpu_translate(image_bytes: bytes, cfg: dict) -> tuple[bytes, str]:
+    """Translate one page on the GPU peer and return (finished page, translator that rendered it).
 
     Factored out so it can be replaced in tests without a network. The peer runs THIS SAME shim, so
     the body it gets is the body /translate would get and the config is passed through untouched -
     that is what makes the returned page land on the key the reader will later ask for.
+
+    The second value is the peer's own `X-Translate-Translator`, and it is not decoration: a peer
+    that cannot reach an LLM answers 200 with a SUBSTITUTED page (`run()` falls back to
+    SECONDARY_CONFIG), so the bytes alone do not say what they are. Callers must attribute with it
+    rather than assuming the config they sent is the config that ran (card #574: /prewarm stored
+    sugoi pages under the 30B's keys this way). An empty string means the peer did not say.
     """
     if not GPU_URL:
         raise GpuUnavailable('no GPU peer configured (set MT_GPU_URL)')
@@ -696,7 +712,9 @@ async def gpu_translate(image_bytes: bytes, cfg: dict) -> bytes:
         raise GpuUnavailable(f'GPU peer returned HTTP {res.status_code}: {res.text[:200]}')
     if not res.content:
         raise GpuUnavailable('GPU peer returned an empty body')
-    return res.content
+    # .strip() because a header written as a space or an empty string must read as "not reported",
+    # not as a translator named ' '.
+    return res.content, (res.headers.get('X-Translate-Translator') or '').strip()
 
 
 # --- GPU peer status, wake, and remote control ---------------------------------------------
@@ -1426,6 +1444,12 @@ async def prewarm(request: Request):
     Failure is 503, never 500: an unreachable peer means "the PC is asleep, try later", and the
     reader shows that as a note rather than as a broken feature. A GPU failure does NOT fall back to
     a local translation - that would turn a 7 s button press into a 70 s one without being asked.
+
+    ATTRIBUTION (card #574): the page is stored under the key of the translator that actually
+    rendered it, taken from the peer's X-Translate-Translator, and a substitution answers 502 instead
+    of 200. Before this, the page was stored under the config the CALLER asked for: apollo's peer has
+    no CUSTOM_OPENAI_* env, so it answered every prewarm request with a sugoi page in 17 s and that
+    page was filed under the 30B's keys, served to readers at 0.00 s with nothing complaining.
     """
     try:
         image_bytes, cfg = await read_image_and_config(request)
@@ -1439,12 +1463,29 @@ async def prewarm(request: Request):
         return JSONResponse({"error": f"invalid image: {exc}"}, status_code=400)
     cfg = effective_config(cfg)
     try:
-        page = await gpu_translate(image_bytes, cfg)
+        page, rendered = await gpu_translate(image_bytes, cfg)
     except GpuUnavailable as exc:
         return JSONResponse({"error": str(exc), "gpu": GPU_URL or None}, status_code=503)
-    write_cache(cache_path(cache_key(image_bytes, cfg)), page)
+    requested = translator_of(cfg)
+    if not rendered:
+        # Cannot attribute, so cannot store: filing it under the requested key is the bug this
+        # fixes, and filing it anywhere else would be a guess at where it belongs.
+        return JSONResponse({"error": "GPU peer did not report a translator (X-Translate-Translator); "
+                                      "page not stored",
+                             "requested": requested, "gpu": GPU_URL or None}, status_code=502)
+    attributed = cfg if rendered == requested else _attributed_config(cfg, rendered)
+    write_cache(cache_path(cache_key(image_bytes, attributed)), page)
+    if rendered != requested:
+        # The page is real and is now stored where it can be found for what it is (the legacy
+        # fallback can serve it to a reader who accepts sugoi), but the prewarm did NOT do what was
+        # asked, and a 200 here would report success while a different thing ran.
+        return JSONResponse({"error": f"peer rendered {rendered}, not {requested}; stored under "
+                                      f"{rendered}'s key",
+                             "requested": requested, "rendered": rendered,
+                             "gpu": GPU_URL or None}, status_code=502)
     return Response(content=page, media_type=media_type(page),
-                    headers={"X-Translate-Source": "gpu", "X-Translate-Cache": "miss"})
+                    headers={"X-Translate-Source": "gpu", "X-Translate-Cache": "miss",
+                             "X-Translate-Translator": rendered})
 
 
 # --- remote control, served by whoever runs this shim ---------------------------------------

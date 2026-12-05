@@ -416,8 +416,18 @@ class TestGlossary(unittest.TestCase):
     def test_no_glossary_configured_changes_nothing(self):
         # The whole point of the gate: a deployment without a dictionary must be byte-identical to
         # the one before this feature, or every stored page loses its key for no benefit.
+        #
+        # The path is PINNED EMPTY rather than read from the environment, because this test is
+        # about "no dictionary configured" and the deployed image sets MT_GLOSSARY_PATH. Reading it
+        # ambiently made this the only failing test in an otherwise green suite - on every run
+        # inside the image, which is exactly where the suite is run before a pin. 1 of 116 red is a
+        # suite nobody reads.
+        self.addCleanup(setattr, shim, 'GLOSSARY_PATH', shim.GLOSSARY_PATH)
+        shim.GLOSSARY_PATH = ''
         self.assertEqual(shim.glossary_config(), {})
-        self.assertNotIn('gpt_config', shim.DEFAULT_CONFIG['translator'])
+        # DEFAULT_CONFIG is built at import time from the same env, so it is deliberately NOT
+        # asserted here: its gpt_config presence is a property of the deployment, and /health is
+        # where that is reported.
 
     def test_an_empty_or_commented_glossary_is_the_same_as_none(self):
         self._glossary('# only comments\n\n   \n')
@@ -768,11 +778,14 @@ class TestPrewarm(unittest.TestCase):
         self.page = _png_bytes(20, 30)
         self.client = TestClient(shim.app)
 
-    def _stub_gpu(self, page=None, exc=None):
+    def _stub_gpu(self, page=None, exc=None, rendered=None):
+        """Fake peer. `rendered` is the translator it REPORTS, which is what attribution follows -
+        the config it was sent is not evidence of what ran (see the substitution test below)."""
         async def fake(image_bytes, cfg):
             if exc is not None:
                 raise exc
-            return page if page is not None else _png_bytes(70, 100, (9, 9, 9))
+            return (page if page is not None else _png_bytes(70, 100, (9, 9, 9)),
+                    rendered if rendered is not None else shim.translator_of(cfg))
         self.addCleanup(setattr, shim, 'gpu_translate', shim.gpu_translate)
         shim.gpu_translate = fake
 
@@ -830,6 +843,47 @@ class TestPrewarm(unittest.TestCase):
         stored = sorted(e.name for e in os.scandir(self.dir))
         self.assertEqual(len(stored), 2, stored)
 
+    def test_a_substituted_page_is_not_filed_under_the_requested_key(self):
+        """The 2026-12-04 defect: apollo's peer has no CUSTOM_OPENAI_* env, so every prewarm came
+        back as a sugoi page (17 s, HTTP 200) and was stored under the 30B's key. A reader then got
+        it at 0.00 s believing it was the model they configured."""
+        ask = {'translator': {'translator': 'custom_openai', 'target_lang': 'ENG'}}
+        self._stub_gpu(rendered='sugoi')
+        r = self.client.post('/prewarm',
+                             files={'image': ('p.png', self.page, 'image/png')},
+                             data={'config': json.dumps(ask)})
+        self.assertEqual(r.status_code, 502, r.text)
+        self.assertEqual(r.json()['rendered'], 'sugoi')
+        self.assertEqual(r.json()['requested'], 'custom_openai')
+
+        # Stored under sugoi's key instead: a custom_openai read must miss (legacy fallback off).
+        miss = self.client.post('/translate',
+                                files={'image': ('p.png', self.page, 'image/png')},
+                                data={'config': json.dumps(ask)},
+                                headers={'X-Translate-Only-If-Cached': '1',
+                                         'X-Translate-Fallback': '0'})
+        self.assertNotEqual(miss.status_code, 200)
+        # ...while a sugoi reader can still use the work that was done.
+        hit = self.client.post('/translate',
+                               files={'image': ('p.png', self.page, 'image/png')},
+                               data={'config': json.dumps(CFG_ENG)},
+                               headers={'X-Translate-Only-If-Cached': '1'})
+        self.assertEqual(hit.status_code, 200)
+        self.assertEqual(hit.headers['x-translate-cache'], 'hit')
+
+    def test_a_peer_that_does_not_report_is_not_trusted(self):
+        """No header means "I will not say what ran", which cannot be filed anywhere honestly."""
+        self._stub_gpu(rendered='')
+        r = self._prewarm()
+        self.assertEqual(r.status_code, 502, r.text)
+        self.assertEqual([e.name for e in os.scandir(self.dir)], [])
+
+    def test_the_response_names_the_translator_that_rendered_it(self):
+        self._stub_gpu()
+        r = self._prewarm()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.headers['x-translate-translator'], 'sugoi')
+
     def test_health_advertises_the_peer_only_when_configured(self):
         self.assertEqual(self.client.get('/health').json()['gpu'], 'http://gpu.test:8091')
         shim.GPU_URL = ''
@@ -877,6 +931,32 @@ class TestGpuTimeouts(unittest.TestCase):
         shim.GPU_URL = 'http://127.0.0.1:1'
         with self.assertRaises(shim.GpuUnavailable):
             asyncio.run(shim.gpu_translate(b'page', CFG_ENG))
+
+    def test_a_successful_page_reports_what_rendered_it(self):
+        """A peer that cannot reach an LLM still answers 200 - with a substituted page. The only
+        thing that distinguishes it from the requested one is the header, so it must come back."""
+        class Ok:
+            def __init__(self, *a, **k):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, *a, **k):
+                return type('R', (), {'status_code': 200, 'content': b'png',
+                                      'headers': {'X-Translate-Translator': ' sugoi '}})()
+
+        self.addCleanup(setattr, shim, 'httpx', shim.httpx)
+        shim.httpx = type('fake', (), {'AsyncClient': Ok, 'HTTPError': httpx.HTTPError,
+                                       'Timeout': httpx.Timeout})
+        self.addCleanup(setattr, shim, 'GPU_URL', shim.GPU_URL)
+        shim.GPU_URL = 'http://127.0.0.1:1'
+        png, rendered = asyncio.run(shim.gpu_translate(b'page', CFG_ENG))
+        self.assertEqual(png, b'png')
+        self.assertEqual(rendered, 'sugoi')  # stripped: the header was sent with padding
 
 
 class TestGpuStatus(unittest.TestCase):
