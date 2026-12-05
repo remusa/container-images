@@ -1451,6 +1451,35 @@ async def cache_put(request: Request):
         return JSONResponse({"error": "write failed (see container logs / disk)"}, status_code=500)
     return {"ok": True, "key": key, "bytes": len(stored), "replaced": replaced}
 
+@app.get("/cache/{key}")
+async def cache_get(key: str):
+    """A stored page, by the cache key the caller computed for itself.
+
+    WHY: every consumer so far has been the READER, which asks /translate with the image it is about
+    to display and cannot tell "already translated" from "not yet" without paying for the miss. This
+    route answers the question directly, so a queue can skip work it would have thrown away and a
+    library can filter on `translated:` without translating anything (homelab#467).
+
+    The key is the whole contract: `sha256(image bytes ‖ 0x00 ‖ sorted key_config JSON)`, which is
+    the formula /translate uses, so a caller that computes it correctly never needs to send the
+    image back over the wire. It is derived in more than one language now, so a fixture pins both
+    sides to the same digest - see testdata/ in library-viewer.
+
+    Read-only, no model, no lock: this must stay answerable while /translate is busy, which is
+    exactly when a caller is deciding whether to queue more work.
+    """
+    if len(key) != 64 or key.strip('0123456789abcdef'):
+        # Not a security boundary - the path never reaches the filesystem unvalidated - but a typo
+        # should say "that is not a key" rather than "not cached", or a caller debugs the wrong end.
+        return JSONResponse({"error": "key must be 64 lowercase hex characters"}, status_code=400)
+    hit = read_entry(key)
+    if hit is None:
+        return JSONResponse({"error": "not cached", "key": key}, status_code=404)
+    # WebP starts with RIFF; everything stored before that change is a real PNG. Deciding from the
+    # bytes rather than the extension means a pre-WebP entry is still served with its own type.
+    media = 'image/webp' if hit[:4] == b'RIFF' else 'image/png'
+    return Response(content=hit, media_type=media, headers={"X-Translate-Cache": "hit"})
+
 @app.post("/prewarm")
 async def prewarm(request: Request):
     """Translate a page on the GPU peer, store it here, and return it.

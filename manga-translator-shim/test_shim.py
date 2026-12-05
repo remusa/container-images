@@ -721,6 +721,63 @@ class TestComicReadContract(unittest.TestCase):
         PILImage.new('RGB', (8, 8), 'white').save(png, format='PNG')
         self.assertEqual(shim.as_png(png.getvalue()), png.getvalue())
 
+class TestCacheGet(unittest.TestCase):
+    """`GET /cache/<key>` answers "is this page already translated" without translating it.
+
+    The point is that the caller computes the key for itself (homelab#467): the reader asks
+    /translate with bytes it is about to display, but a queue or a filter wants the answer BEFORE
+    spending anything, and a 404 that costs a few milliseconds is what makes `translated:` cheap.
+
+    Deliberately no lock and no model: it has to stay answerable while /translate is busy, since
+    that is when a caller is deciding whether to enqueue more work.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='mt-get-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.addCleanup(setattr, shim, 'CACHE_DIR', shim.CACHE_DIR)
+        shim.CACHE_DIR = self.dir
+        self.client = TestClient(shim.app)
+
+    def test_a_stored_page_is_served_with_its_own_type(self):
+        image = b'page bytes'
+        key = shim.cache_key(image, CFG_ENG)
+        shim.write_cache(shim.cache_path(key), _png_bytes(40, 60, (10, 20, 30)))
+        r = self.client.get('/cache/' + key)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers['content-type'], 'image/webp')
+        self.assertEqual(r.headers['x-translate-cache'], 'hit')
+        self.assertEqual(PILImage.open(io.BytesIO(r.content)).size, (40, 60))
+
+    def test_a_page_stored_before_the_webp_change_keeps_its_png_type(self):
+        image = b'old page'
+        key = shim.cache_key(image, CFG_ENG)
+        with open(os.path.join(self.dir, key + '.png'), 'wb') as f:
+            f.write(_png_bytes(10, 10))
+        r = self.client.get('/cache/' + key)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers['content-type'], 'image/png')
+
+    def test_a_key_that_was_never_translated_is_a_404_not_an_error(self):
+        r = self.client.get('/cache/' + shim.cache_key(b'nothing here', CFG_ENG))
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.json()['error'], 'not cached')
+
+    def test_a_malformed_key_is_rejected_as_malformed(self):
+        # The difference matters for debugging: "not cached" and "you did not compute the key" look
+        # identical from a caller that sent the wrong thing.
+        for bad in ('short', 'Z' * 64, 'a' * 63, 'a' * 65):
+            r = self.client.get('/cache/' + bad)
+            self.assertEqual(r.status_code, 400, bad)
+
+    def test_the_endpoint_answers_while_the_store_is_readable_and_the_model_is_not(self):
+        # Nothing here loads a translator: no model dir, no endpoint, no lock taken.
+        image = b'no model needed'
+        key = shim.cache_key(image, CFG_ENG)
+        shim.write_cache(shim.cache_path(key), _png_bytes(20, 20))
+        r = self.client.get('/cache/' + key)
+        self.assertEqual(r.status_code, 200)
+
 class TestCachePut(unittest.TestCase):
     """`POST /cache/put` lets a GPU host pre-translate a chapter and hand the pages to the store.
 
