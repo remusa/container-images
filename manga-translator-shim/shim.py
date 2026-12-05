@@ -562,6 +562,16 @@ def legacy_fallback_allowed(request: Request) -> bool:
     return val not in ("0", "false", "no", "off")
 
 
+def refresh_requested(request: Request) -> bool:
+    """Whether the caller asked for the page to be translated AGAIN, ignoring a stored one.
+
+    WHY it exists: the cache key is sha256(image, config) and the config carries the translator's
+    NAME, not which model answered. A page rendered by an older model (or by the fallback on a cold
+    start) is byte-for-byte indistinguishable from a current one, so without this the only fix for a
+    page that reads badly is a cache-wide purge - which throws away the good pages too.
+    """
+    return (request.headers.get("x-translate-refresh") or "").strip().lower() in ("1", "true", "yes")
+
 async def translator_reachable(cfg: dict) -> bool:
     """Whether the configured translator can answer right now.
 
@@ -642,26 +652,36 @@ async def _translate_page(image: Image.Image, cfg: dict) -> bytes:
     _ensure_idle_unload_task(translator)
     return await asyncio.to_thread(_translate_blocking, image, cfg)
 
-async def run(image_bytes: bytes, cfg: dict, allow_legacy: bool = True) -> tuple[bytes, bool, dict]:
+async def run(image_bytes: bytes, cfg: dict, allow_legacy: bool = True,
+        refresh: bool = False) -> tuple[bytes, bool, dict]:
     """Returns (png, served_from_cache, config_that_produced_it).
 
     A translator that cannot answer does not fail the page when allow_legacy is set: the page is
     translated with SECONDARY_CONFIG instead, stored under THAT config's key, and attributed to it.
     Storing under the key that actually produced the bytes is what stops a sugoi page from being
     served later to a request that never asked for sugoi.
+
+    `refresh` ignores a stored page and translates again, overwriting the entry when it succeeds.
+    It exists because the MODEL is not part of the key (config carries only the translator name and
+    target language), so pages rendered by an older model are indistinguishable from current ones
+    and would otherwise be served forever. Overwrite-on-success, never delete-first: a refresh that
+    fails leaves the page it was replacing in place.
     """
     cfg = effective_config(cfg)
-    hit, src = read_entry_for(image_bytes, cfg, allow_legacy)
-    if hit is not None:
-        return hit, True, src
+    if not refresh:
+        hit, src = read_entry_for(image_bytes, cfg, allow_legacy)
+        if hit is not None:
+            return hit, True, src
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     async with _lock:
         # Re-check under the lock. The fast path above runs before either of two clicks on an
         # uncached page has queued, so without this both would pay the full translation - the
-        # expensive case, and exactly what a double-click produces.
-        hit, src = read_entry_for(image_bytes, cfg, allow_legacy)
-        if hit is not None:
-            return hit, True, src
+        # expensive case, and exactly what a double-click produces. A refresh skips this too, or the
+        # second click of a double would silently return the page the first one just wrote.
+        if not refresh:
+            hit, src = read_entry_for(image_bytes, cfg, allow_legacy)
+            if hit is not None:
+                return hit, True, src
         used = cfg
         # Unreachable is not the same as broken: skip straight to the secondary rather than wait for
         # a timeout, unless the caller asked for no substitution at all.
@@ -702,7 +722,7 @@ class GpuUnavailable(Exception):
     translation error so /prewarm can answer 503 (try later) instead of 500 (it is broken)."""
 
 
-async def gpu_translate(image_bytes: bytes, cfg: dict) -> tuple[bytes, str]:
+async def gpu_translate(image_bytes: bytes, cfg: dict, refresh: bool = False) -> tuple[bytes, str]:
     """Translate one page on the GPU peer and return (finished page, translator that rendered it).
 
     Factored out so it can be replaced in tests without a network. The peer runs THIS SAME shim, so
@@ -714,6 +734,10 @@ async def gpu_translate(image_bytes: bytes, cfg: dict) -> tuple[bytes, str]:
     SECONDARY_CONFIG), so the bytes alone do not say what they are. Callers must attribute with it
     rather than assuming the config they sent is the config that ran (card #574: /prewarm stored
     sugoi pages under the 30B's keys this way). An empty string means the peer did not say.
+
+    `refresh` is forwarded, and it has to be: the peer keeps its OWN cache (a different disk, its own
+    entries), so a refresh that stopped at this door would be answered by the peer's stale copy in
+    five seconds and look like it worked.
     """
     if not GPU_URL:
         raise GpuUnavailable('no GPU peer configured (set MT_GPU_URL)')
@@ -722,9 +746,10 @@ async def gpu_translate(image_bytes: bytes, cfg: dict) -> tuple[bytes, str]:
         # Split timeouts: failing to CONNECT must be fast (see GPU_CONNECT_TIMEOUT), while a
         # connected peer is allowed the full cold-start budget to answer.
         timeout = httpx.Timeout(GPU_TIMEOUT, connect=GPU_CONNECT_TIMEOUT)
+        headers = {'X-Translate-Refresh': '1'} if refresh else {}
         async with httpx.AsyncClient(timeout=timeout) as client:
             res = await client.post(GPU_URL + '/translate', files=files,
-                                    data={'config': json.dumps(cfg)})
+                                    data={'config': json.dumps(cfg)}, headers=headers)
     except httpx.HTTPError as exc:
         # Connect/read timeouts and refused connections all land here, and all mean the same thing to
         # the caller: the PC is asleep or the service is down. Say so plainly rather than leaking a
@@ -1378,6 +1403,9 @@ async def translate(request: Request):
     # not consent. 204 means "not cached", which the reader treats as "leave the original".
     only_cached = (request.headers.get("x-translate-only-if-cached") or "").lower() in ("1", "true", "yes")
     allow_legacy = legacy_fallback_allowed(request)
+    # Translate again even though a page is stored: the model that rendered it is not in the key, so
+    # this is the only way to replace a page an older model produced (or the reader's "redo" button).
+    refresh = refresh_requested(request)
     try:
         image_bytes, cfg = await read_image_and_config(request)
         if only_cached:
@@ -1387,7 +1415,7 @@ async def translate(request: Request):
             return Response(content=hit, media_type=media_type(hit),
                             headers={"X-Translate-Cache": "hit",
                                      "X-Translate-Translator": translator_of(src)})
-        png, cached, src = await run(image_bytes, cfg, allow_legacy)
+        png, cached, src = await run(image_bytes, cfg, allow_legacy, refresh=refresh)
         # The reader cannot otherwise tell a 0.4 s cache hit from a 78 s translation - the button
         # looks identical either way, which is exactly how "it translated again" gets reported when
         # nothing was translated. Same-origin through Caddy, so the header is readable without CORS.
@@ -1518,7 +1546,7 @@ async def prewarm(request: Request):
         return JSONResponse({"error": f"invalid image: {exc}"}, status_code=400)
     cfg = effective_config(cfg)
     try:
-        page, rendered = await gpu_translate(image_bytes, cfg)
+        page, rendered = await gpu_translate(image_bytes, cfg, refresh=refresh_requested(request))
     except GpuUnavailable as exc:
         return JSONResponse({"error": str(exc), "gpu": GPU_URL or None}, status_code=503)
     requested = translator_of(cfg)

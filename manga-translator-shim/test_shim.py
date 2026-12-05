@@ -903,7 +903,7 @@ class TestPrewarm(unittest.TestCase):
     def _stub_gpu(self, page=None, exc=None, rendered=None):
         """Fake peer. `rendered` is the translator it REPORTS, which is what attribution follows -
         the config it was sent is not evidence of what ran (see the substitution test below)."""
-        async def fake(image_bytes, cfg):
+        async def fake(image_bytes, cfg, refresh=False):
             if exc is not None:
                 raise exc
             return (page if page is not None else _png_bytes(70, 100, (9, 9, 9)),
@@ -1633,3 +1633,167 @@ class TestQueue(unittest.TestCase):
             r2 = self.client.get('/translate/queue/status')
             self.assertEqual(r2.status_code, 200)
             self.assertIn('pending', r2.json())
+
+
+def _req(headers=None):
+    """A bare Request, for the header readers that need nothing else."""
+    return shim.Request({'type': 'http', 'headers': [(k.lower().encode(), v.encode())
+                                                     for k, v in (headers or {}).items()]})
+
+
+class TestRefresh(unittest.TestCase):
+    """`X-Translate-Refresh: 1` translates again and replaces the stored page.
+
+    The gap it closes is not exotic: the cache key is sha256(image, config) and the config names the
+    TRANSLATOR, not the model that answered. So a page rendered by an older model - or by the fallback
+    on a cold start - is indistinguishable from a current one and is served forever. Without a
+    per-page redo the only remedies are a cache purge (throws away the good pages) or editing every
+    bad page by hand.
+
+    Two properties matter more than the happy path: a refresh must never leave a hole (translate
+    first, overwrite on success), and it must not replace the page when the translation fails.
+    """
+
+    CFG = {'translator': {'translator': 'custom_openai', 'target_lang': 'ENG'}}
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='mt-refresh-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for name in ('CACHE_DIR', 'get_translator', 'translator_reachable'):
+            self.addCleanup(setattr, shim, name, getattr(shim, name, None))
+        shim.CACHE_DIR = self.dir
+        shim.LLM_WAKE_WAIT = 0
+        shim.LLM_RETRY_WAIT = 0.01
+        self.addCleanup(setattr, shim, 'LLM_WAKE_WAIT', shim.LLM_WAKE_WAIT)
+        self.addCleanup(setattr, shim, 'LLM_RETRY_WAIT', shim.LLM_RETRY_WAIT)
+        self.client = TestClient(shim.app)
+        self.calls = []
+        self.page = _png_bytes(24, 36)  # a real image: the miss path opens it to translate
+
+    def _translator(self, fail=False, size=(40, 60), fail_all=False):
+        calls, page = self.calls, _png_bytes(*size)
+
+        class Ctx:
+            result = PILImage.open(io.BytesIO(page))
+
+        class T:
+            async def translate(_self, image, config):
+                calls.append(config.translator.translator)
+                # Only the model refuses. The fallback must still work, or "the refresh produced a
+                # page" would be asserting a substitution that cannot happen.
+                if fail_all or (fail and config.translator.translator != 'sugoi'):
+                    raise RuntimeError('model refused the page')
+                return Ctx()
+        shim.get_translator = lambda: T()
+
+    def _reachable(self, value=True):
+        async def probe(cfg):
+            return value
+        shim.translator_reachable = probe
+
+    def _ask(self, refresh=None):
+        headers = {'X-Translate-Refresh': refresh} if refresh is not None else {}
+        return self.client.post('/translate',
+                                files={'image': ('page.png', self.page, 'image/png')},
+                                data={'config': json.dumps(self.CFG)}, headers=headers)
+
+    def test_without_the_header_the_second_call_is_still_a_cache_hit(self):
+        # The property the reader depends on: nothing about this change may make fast pages slow.
+        self._translator()
+        self._reachable()
+        first = self._ask()
+        second = self._ask()
+        self.assertEqual(first.headers['x-translate-cache'], 'miss')
+        self.assertEqual(second.headers['x-translate-cache'], 'hit')
+        self.assertEqual(len(self.calls), 1, 'the second call must not reach the translator')
+
+    def test_the_header_translates_again_and_replaces_the_stored_page(self):
+        self._translator(size=(40, 60))
+        self._reachable()
+        self._ask()
+        before = shim.read_entry(shim.cache_key(self.page, self.CFG))
+        self.assertEqual(PILImage.open(io.BytesIO(before)).size, (40, 60))
+
+        self._translator(size=(41, 61))  # the "better" model answers differently
+        r = self._ask('1')
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.headers['x-translate-cache'], 'miss', 'a refresh must not report a hit')
+        after = shim.read_entry(shim.cache_key(self.page, self.CFG))
+        self.assertEqual(PILImage.open(io.BytesIO(after)).size, (41, 61),
+                         'the entry was not replaced')
+
+    def test_a_failed_refresh_leaves_the_page_it_was_replacing(self):
+        # Overwrite-on-success, not delete-then-translate: a mis-click must not cost a good page.
+        self._translator()
+        self._reachable()
+        self._ask()
+        good = shim.read_entry(shim.cache_key(self.page, self.CFG))
+
+        self._translator(fail_all=True)  # nothing can render, so the refresh cannot complete
+        r = self._ask('1')
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(shim.read_entry(shim.cache_key(self.page, self.CFG)), good)
+
+    def test_a_refresh_falls_back_like_anything_else_when_the_model_refuses(self):
+        # The redo button must still produce a page on a refusal - stored under the fallback's key,
+        # attributed to it, never under the model's.
+        self._translator(fail=True)
+        self._reachable()
+        r = self._ask('1')
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.headers['x-translate-translator'], 'sugoi')
+        self.assertIsNotNone(shim.read_entry(shim.cache_key(self.page, shim.SECONDARY_CONFIG)))
+
+    def test_a_refresh_is_forwarded_to_the_gpu_peer(self):
+        # The peer has its OWN cache on its own disk: a refresh that stopped at this door would be
+        # answered by the peer's stale copy in five seconds and look like it worked.
+        seen = {}
+
+        class Ok:
+            def __init__(self, *a, **k):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, files=None, data=None, headers=None):
+                seen['headers'] = headers or {}
+                return type('R', (), {'status_code': 200, 'content': b'png',
+                                      'headers': {'X-Translate-Translator': 'custom_openai'}})()
+
+        self.addCleanup(setattr, shim, 'httpx', shim.httpx)
+        self.addCleanup(setattr, shim, 'GPU_URL', shim.GPU_URL)
+        shim.httpx = type('fake', (), {'AsyncClient': Ok, 'HTTPError': httpx.HTTPError,
+                                       'Timeout': httpx.Timeout})
+        shim.GPU_URL = 'http://127.0.0.1:1'
+
+        asyncio.run(shim.gpu_translate(b'page', self.CFG, refresh=True))
+        self.assertEqual(seen['headers'].get('X-Translate-Refresh'), '1')
+        asyncio.run(shim.gpu_translate(b'page', self.CFG))
+        self.assertNotIn('X-Translate-Refresh', seen['headers'],
+                         'a normal page must not ask the peer to redo work')
+
+    def test_the_header_spellings_a_cli_might_send_all_work(self):
+        for value in ('1', 'true', 'YES', ' true '):
+            self.assertEqual(shim.refresh_requested(_req({'X-Translate-Refresh': value})), True, value)
+        for value in ('', '0', 'false', 'no'):
+            self.assertEqual(shim.refresh_requested(_req({'X-Translate-Refresh': value})), False, value)
+
+    def test_prewarm_with_the_header_refreshes_on_the_peer(self):
+        self.addCleanup(setattr, shim, 'gpu_translate', shim.gpu_translate)
+        seen = {}
+
+        async def fake(image_bytes, cfg, refresh=False):
+            seen['refresh'] = refresh
+            return _png_bytes(40, 60), 'custom_openai'
+        shim.gpu_translate = fake
+
+        r = self.client.post('/prewarm',
+                             files={'image': ('p.png', _png_bytes(20, 20), 'image/png')},
+                             data={'config': json.dumps(self.CFG)},
+                             headers={'X-Translate-Refresh': '1'})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(seen.get('refresh'), '/prewarm dropped the refresh header')
