@@ -884,6 +884,18 @@ class TestPrewarm(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.headers['x-translate-translator'], 'sugoi')
 
+    def test_health_names_the_model_this_deployment_is_configured_for(self):
+        """The peer ran without CUSTOM_OPENAI_* for as long as it existed, and /health said nothing
+        about which model it was for - so "peer answers 200 with a substituted page" was invisible.
+        push-peer.sh --check compares this field between the two hosts (card #575)."""
+        self.addCleanup(setattr, shim, 'LLM_MODEL', shim.LLM_MODEL)
+        shim.LLM_MODEL = 'Hy-MT2-30B-A3B-Q4_K_M'
+        self.assertEqual(self.client.get('/health').json()['llm_model'], 'Hy-MT2-30B-A3B-Q4_K_M')
+        # An unset model must read as "not configured", not as an empty string the check would
+        # compare against another empty string and call a match.
+        shim.LLM_MODEL = ''
+        self.assertIsNone(self.client.get('/health').json()['llm_model'])
+
     def test_health_advertises_the_peer_only_when_configured(self):
         self.assertEqual(self.client.get('/health').json()['gpu'], 'http://gpu.test:8091')
         shim.GPU_URL = ''

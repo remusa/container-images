@@ -363,6 +363,8 @@ SECONDARY_CONFIG = {"translator": {"translator": os.environ.get('MT_SECONDARY_TR
 # translator uses a 999 s timeout with its own retries, so a sleeping apollo would hold the page - and
 # the translation lock - for minutes before anyone learns it is unreachable.
 LLM_BASE = os.environ.get('CUSTOM_OPENAI_API_BASE', '').rstrip('/')
+# Reported by /health so a peer running a different model is visible to push-peer.sh --check.
+LLM_MODEL = os.environ.get('CUSTOM_OPENAI_MODEL', '')
 LLM_PROBE_TIMEOUT = float(os.environ.get('MT_LLM_PROBE_TIMEOUT', '3'))
 # How long to give apollo to come back after a wake packet before giving up on it for this page.
 # BIOS POST plus a Windows boot is ~60-90 s; the reader is waiting, so we do not chase it longer. 0
@@ -1164,6 +1166,10 @@ async def health():
             # The cached verdict (never a live probe - see start_gpu_probe). `state` drives the pill
             # and `vram` is what makes "unload the model" a decision the user can see the result of.
             "gpu_state": gpu_state(),
+            # Which model this deployment is configured for. Compared by push-peer.sh against the
+            # front door, because a peer with no CUSTOM_OPENAI_* env answered every request with a
+            # substituted page and nothing in /health said so (card #575).
+            "llm_model": LLM_MODEL or None,
             # What the CONTROLS can actually do, so one is never offered that cannot work. `wake` is
             # ours (a broadcast); the other two act on the peer, so its answer wins when there is one.
             "controls": effective_controls(),
