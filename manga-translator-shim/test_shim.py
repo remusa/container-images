@@ -325,6 +325,8 @@ class TestSecondaryFallback(unittest.TestCase):
             self.addCleanup(setattr, shim, name, getattr(shim, name, None))
         shim.CACHE_DIR = self.dir
         shim.LLM_WAKE_WAIT = 0          # the wake wait is real time; never sleep in a test
+        self.addCleanup(setattr, shim, 'LLM_RETRY_WAIT', shim.LLM_RETRY_WAIT)
+        shim.LLM_RETRY_WAIT = 0.01      # same reason: the cold-LLM retry waits for a load
         self.page = _png_bytes(20, 30)  # a real image: the miss path opens it to translate
 
     def _fake_translator(self, fail=False):
@@ -360,6 +362,69 @@ class TestSecondaryFallback(unittest.TestCase):
         # the secondary's key holds it; the LLM's key does not, so a later LLM request re-translates
         self.assertIsNotNone(shim.read_entry(shim.cache_key(self.page, shim.SECONDARY_CONFIG)))
         self.assertIsNone(shim.read_entry(shim.cache_key(self.page, self.LLM)))
+
+    def test_a_cold_llm_is_retried_before_being_given_up_on(self):
+        """Card #576: the first request after an idle window can fail while the model loads. One
+        retry on the SAME translator is worth far more than the alternative - a whole page rendered
+        by the fallback, stored under the fallback's key, permanently."""
+        calls = []
+
+        class Ctx:
+            result = PILImage.new('RGB', (40, 60), (10, 20, 30))
+
+        class T:
+            async def translate(_self, image, config):
+                calls.append(config.translator.translator)
+                if len(calls) == 1:
+                    raise RuntimeError('model still loading')
+                return Ctx()
+
+        self.addCleanup(setattr, shim, 'get_translator', shim.get_translator)
+        shim.get_translator = lambda: T()
+        self._reachable(True)
+
+        png, cached, src = asyncio.run(shim.run(self.page, self.LLM))
+        self.assertFalse(cached)
+        self.assertEqual(calls, ['custom_openai', 'custom_openai'], 'must retry the same translator')
+        self.assertEqual(shim.translator_of(src), 'custom_openai')
+        # and it is filed under the model, not the fallback
+        self.assertIsNotNone(shim.read_entry(shim.cache_key(self.page, self.LLM)))
+        self.assertIsNone(shim.read_entry(shim.cache_key(self.page, shim.SECONDARY_CONFIG)))
+
+    def test_a_cold_llm_that_stays_dead_still_falls_back(self):
+        """The retry is bounded: a genuinely dead endpoint must not hold the page twice over."""
+        calls = []
+
+        class T:
+            async def translate(_self, image, config):
+                calls.append(config.translator.translator)
+                if config.translator.translator != 'sugoi':
+                    raise RuntimeError('endpoint died')
+                return type('Ctx', (), {'result': PILImage.new('RGB', (40, 60))})()
+
+        self.addCleanup(setattr, shim, 'get_translator', shim.get_translator)
+        shim.get_translator = lambda: T()
+        self._reachable(True)
+
+        png, cached, src = asyncio.run(shim.run(self.page, self.LLM))
+        self.assertEqual(calls, ['custom_openai', 'custom_openai', 'sugoi'])
+        self.assertEqual(shim.translator_of(src), 'sugoi')
+
+    def test_a_caller_who_forbade_substitution_gets_no_second_attempt(self):
+        calls = []
+
+        class T:
+            async def translate(_self, image, config):
+                calls.append(config.translator.translator)
+                raise RuntimeError('endpoint died')
+
+        self.addCleanup(setattr, shim, 'get_translator', shim.get_translator)
+        shim.get_translator = lambda: T()
+        self._reachable(True)
+
+        with self.assertRaises(RuntimeError):
+            asyncio.run(shim.run(self.page, self.LLM, allow_legacy=False))
+        self.assertEqual(calls, ['custom_openai'])
 
     def test_a_translator_error_mid_request_falls_back(self):
         self._fake_translator(fail=True)

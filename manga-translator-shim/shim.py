@@ -370,6 +370,9 @@ LLM_PROBE_TIMEOUT = float(os.environ.get('MT_LLM_PROBE_TIMEOUT', '3'))
 # BIOS POST plus a Windows boot is ~60-90 s; the reader is waiting, so we do not chase it longer. 0
 # disables the wait (the wake packet is still sent).
 LLM_WAKE_WAIT = float(os.environ.get('MT_LLM_WAKE_WAIT', '45'))
+# How long to wait before re-asking the SAME LLM after a failed request. A cold load is the
+# usual cause and it finishes on its own; see the retry in run() (card #576).
+LLM_RETRY_WAIT = float(os.environ.get('MT_LLM_RETRY_WAIT', '20'))
 
 # Token for the write endpoint. UNSET MEANS OFF: a store that anything on the LAN can write is a
 # store the reader cannot trust, and this one is fed from another host (a GPU batch job), so it
@@ -664,15 +667,32 @@ async def run(image_bytes: bytes, cfg: dict, allow_legacy: bool = True) -> tuple
         # a timeout, unless the caller asked for no substitution at all.
         if allow_legacy and not await translator_reachable(cfg):
             used = SECONDARY_CONFIG
-        try:
-            png = await _translate_page(image, used)
-        except Exception:
-            if not allow_legacy or used == SECONDARY_CONFIG:
-                raise
-            # Translating broke mid-request (model refused the page, endpoint died, auth). One
-            # retry with the always-available translator beats a 500 on a page a person is reading.
-            used = SECONDARY_CONFIG
-            png = await _translate_page(image, used)
+        # A cold LLM is not a broken LLM (card #576). The router answers /models before a single
+        # weight is resident, so translator_reachable() says yes and the first request after an idle
+        # window can fail while the model is still coming off disk. Retrying the SAME translator
+        # once, after the load the first attempt started has had LLM_RETRY_WAIT to finish, beats the
+        # alternative - a whole page rendered by the fallback and stored under the fallback's key,
+        # which is a permanent quality loss for one slow request.
+        attempts = [used]
+        if allow_legacy and translator_of(used) == 'custom_openai' and LLM_RETRY_WAIT > 0:
+            attempts.append(used)
+        if allow_legacy and used != SECONDARY_CONFIG:
+            attempts.append(SECONDARY_CONFIG)
+        png = None
+        last: Exception | None = None
+        for i, attempt_cfg in enumerate(attempts):
+            try:
+                png = await _translate_page(image, attempt_cfg)
+                used = attempt_cfg
+                break
+            except Exception as exc:  # noqa: BLE001 - the last one is re-raised below
+                last = exc
+                # Wait only before a repeat of the SAME translator: the fallback has nothing to
+                # warm up, and a caller who forbade substitution gets no second attempt at all.
+                if i + 1 < len(attempts) and translator_of(attempts[i + 1]) == translator_of(attempt_cfg):
+                    await asyncio.sleep(LLM_RETRY_WAIT)
+        if png is None:
+            raise last if last is not None else RuntimeError('no translation attempted')
         write_cache(cache_path(cache_key(image_bytes, used)), png)
     return png, False, used
 
