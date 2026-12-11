@@ -562,6 +562,102 @@ class TestGlossary(unittest.TestCase):
         body = open(shim.GPT_CONFIG_PATH, encoding='utf-8').read()
         self.assertIn('{{weird}} -> {{also weird}}', body)
 
+class TestPreviousPageContext(unittest.TestCase):
+    """homelab#538 design 1: the previous page's translation rides in the system prompt.
+
+    The shim is page-scoped by design (one image per request, content-addressed cache), so chapter
+    identity has to arrive from the caller: X-Translate-Series / X-Translate-Page, sent by the
+    library-viewer's translate jobs, which are the only caller that knows the chapter. The lines
+    themselves are recovered from `ctx.text_regions[].translation` -- the attribute upstream's own
+    context-aware path reads (manga_translator.py `all_page_translations`) -- and kept in a sidecar
+    keyed by series+page, NOT in MT's process-lifetime `all_page_translations`, which accumulates
+    across chapters on a singleton MangaTranslator.
+
+    Gating mirrors the glossary (#539): context off (MT_CONTEXT unset) must be byte-identical to
+    today's prompt and keys, or shipping it re-keys/tests the whole store for no benefit.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='mt-ctx-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for name in ('CONTEXT_ENABLED', 'CONTEXT_PATH', 'GPT_CONFIG_PATH', 'CONTEXT_VERSION'):
+            self.addCleanup(setattr, shim, name, getattr(shim, name, None))
+        shim.CONTEXT_ENABLED = True
+        shim.CONTEXT_PATH = os.path.join(self.dir, 'ctx-text.json')
+        shim.GPT_CONFIG_PATH = os.path.join(self.dir, 'mt-gpt.yaml')
+
+    def test_disabled_context_changes_nothing(self):
+        shim.CONTEXT_ENABLED = False
+        shim.store_page_text('src/gal', 1, ['hello'])
+        self.assertEqual(shim.page_lines('src/gal', 1), [])
+        cfg = {'translator': {'translator': 'custom_openai', 'target_lang': 'ENG'}}
+        self.assertEqual(shim.context_config_for('src/gal', 2, cfg), cfg)
+
+    def test_sidecar_round_trips_page_lines(self):
+        shim.store_page_text('src/gal', 3, ['First line.', 'Second line.'])
+        self.assertEqual(shim.page_lines('src/gal', 3), ['First line.', 'Second line.'])
+        self.assertEqual(shim.page_lines('src/gal', 4), [])
+        self.assertEqual(shim.page_lines('other/gal', 3), [])
+
+    def test_a_corrupt_sidecar_reads_as_no_context_not_a_crash(self):
+        with open(shim.CONTEXT_PATH, 'w', encoding='utf-8') as fh:
+            fh.write('{not json')
+        self.assertEqual(shim.page_lines('src/gal', 1), [])
+
+    def test_lines_are_extracted_from_the_mt_context(self):
+        class Region:
+            def __init__(self, translation):
+                self.translation = translation
+        class Ctx:
+            text_regions = [Region('Hello.'), Region(''), Region('World.')]
+        self.assertEqual(shim.extract_translations(Ctx()), ['Hello.', 'World.'])
+        self.assertEqual(shim.extract_translations(object()), [])
+
+    def test_previous_page_goes_in_the_system_message(self):
+        shim.store_page_text('src/gal', 1, ['She whispered his name.'])
+        cfg = {'translator': {'translator': 'custom_openai', 'target_lang': 'ENG'}}
+        out = shim.context_config_for('src/gal', 2, cfg)
+        self.assertIn('gpt_config', out['translator'])
+        body = open(out['translator']['gpt_config'], encoding='utf-8').read()
+        self.assertIn('chat_system_template: |', body)
+        self.assertIn('previous page', body.lower())
+        self.assertIn('She whispered his name.', body)
+        self.assertNotIn('prompt_template:', body,
+                         'user-message injection is measurably ignored (see TestGlossary)')
+        # The caller's config dict must not be mutated: it is also the cache-key input.
+        self.assertNotIn('gpt_config', cfg['translator'])
+
+    def test_first_page_has_no_context_line(self):
+        cfg = {'translator': {'translator': 'custom_openai', 'target_lang': 'ENG'}}
+        out = shim.context_config_for('src/gal', 1, cfg)
+        self.assertEqual(out, cfg)
+
+    def test_a_non_llm_translator_gets_no_context(self):
+        # sugoi is the CPU fallback; a GPT system template would be dead weight there and the
+        # fallback path must stay byte-identical.
+        shim.store_page_text('src/gal', 1, ['Hello.'])
+        cfg = {'translator': {'translator': 'sugoi', 'target_lang': 'ENG'}}
+        self.assertEqual(shim.context_config_for('src/gal', 2, cfg), cfg)
+
+    def test_context_version_re_keys_only_when_set(self):
+        base = shim.cache_key(b'page', CFG_ENG)
+        self.addCleanup(setattr, shim, 'CONTEXT_VERSION', shim.CONTEXT_VERSION)
+        shim.CONTEXT_VERSION = ''
+        self.assertEqual(shim.cache_key(b'page', CFG_ENG), base)
+        shim.CONTEXT_VERSION = 'v1'
+        self.assertNotEqual(shim.cache_key(b'page', CFG_ENG), base)
+        self.assertIn('context_version', shim.key_config(CFG_ENG))
+
+    def test_series_and_page_headers_parse_defensively(self):
+        self.assertEqual(shim.parse_context_headers(
+            {'x-translate-series': 'src/gal', 'x-translate-page': '7'}), ('src/gal', 7))
+        self.assertEqual(shim.parse_context_headers({}), ('', None))
+        self.assertEqual(shim.parse_context_headers(
+            {'x-translate-series': 'src/gal', 'x-translate-page': 'seven'}), ('src/gal', None))
+        self.assertEqual(shim.parse_context_headers(
+            {'x-translate-series': 'src/gal', 'x-translate-page': '-2'}), ('src/gal', None))
+
+
 def _png_bytes(w, h, colour=(210, 210, 210)):
     """A real PNG, because the store re-encodes and needs something PIL can open."""
     out = io.BytesIO()
@@ -903,7 +999,8 @@ class TestPrewarm(unittest.TestCase):
     def _stub_gpu(self, page=None, exc=None, rendered=None):
         """Fake peer. `rendered` is the translator it REPORTS, which is what attribution follows -
         the config it was sent is not evidence of what ran (see the substitution test below)."""
-        async def fake(image_bytes, cfg, refresh=False):
+        async def fake(image_bytes, cfg, refresh=False, series='', **kw):
+            self._gpu_context = (series, kw.get('page'))
             if exc is not None:
                 raise exc
             return (page if page is not None else _png_bytes(70, 100, (9, 9, 9)),
@@ -964,6 +1061,16 @@ class TestPrewarm(unittest.TestCase):
         self.assertEqual(other.status_code, 200)
         stored = sorted(e.name for e in os.scandir(self.dir))
         self.assertEqual(len(stored), 2, stored)
+
+    def test_prewarm_forwards_the_chapter_context_to_the_peer(self):
+        # homelab#538: the peer is this same shim and keeps its own sidecar, so the chapter name
+        # has to travel with the page or GPU batches silently translate context-free.
+        self._stub_gpu()
+        r = self.client.post('/prewarm', files={'image': ('p.png', self.page, 'image/png')},
+                             data={'config': json.dumps(CFG_ENG)},
+                             headers={'X-Translate-Series': 'nh/gal-1', 'X-Translate-Page': '3'})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self._gpu_context, ('nh/gal-1', 3))
 
     def test_a_substituted_page_is_not_filed_under_the_requested_key(self):
         """The 2026-12-04 defect: apollo's peer has no CUSTOM_OPENAI_* env, so every prewarm came
@@ -1786,7 +1893,7 @@ class TestRefresh(unittest.TestCase):
         self.addCleanup(setattr, shim, 'gpu_translate', shim.gpu_translate)
         seen = {}
 
-        async def fake(image_bytes, cfg, refresh=False):
+        async def fake(image_bytes, cfg, refresh=False, **kw):
             seen['refresh'] = refresh
             return _png_bytes(40, 60), 'custom_openai'
         shim.gpu_translate = fake
