@@ -405,6 +405,11 @@ DEFAULT_CONFIG = {"translator": {"translator": os.environ.get('MT_TRANSLATOR', '
                              "no_hyphenation": True,
                              "disable_font_border": True}}
 
+# The deployment's own gpt_config, present iff a glossary is configured (glossary_config above
+# is what writes mt-gpt.yaml). effective_config applies it to custom_openai requests that carry
+# no gpt_config of their own; derived from DEFAULT_CONFIG so the write happens exactly once.
+_DEPLOY_GPT_CONFIG = DEFAULT_CONFIG['translator'].get('gpt_config')
+
 # --- previous-page context (homelab#538) ---------------------------------------------------
 #
 # WHAT: page N is translated with page N-1's already-rendered lines in its system prompt, so names,
@@ -1181,7 +1186,20 @@ async def peer_control(path: str) -> dict:
 def effective_config(cfg: dict | None) -> dict:
     """What a missing or empty config means. One place, because the cache key and the translation must
     agree - if they normalise differently, every restore misses the entry that was just written."""
-    return cfg or DEFAULT_CONFIG
+    cfg = cfg or DEFAULT_CONFIG
+    translator = cfg.get('translator')
+    if (_DEPLOY_GPT_CONFIG and isinstance(translator, dict)
+            and translator.get('translator') == 'custom_openai'
+            and 'gpt_config' not in translator):
+        # A client naming custom_openai without its own gpt_config (the library viewer's shared
+        # shape, ComicRead's) otherwise gets the class-default system template, which has no
+        # glossary block. Measured 2026-12-12 by reading chat_system_template both ways:
+        # 1608 chars with no config loaded, 1808 with the deployment mt-gpt.yaml (the MANDATORY
+        # TERMINOLOGY block). The glossary is a deployment property - glossary_config is what
+        # writes that file - so it is applied here, the one normaliser every path shares.
+        # Cache-neutral: key_config strips gpt_config from the key.
+        return {**cfg, 'translator': {**translator, 'gpt_config': _DEPLOY_GPT_CONFIG}}
+    return cfg
 
 
 # A glossary edits the prompt, not the identity of a page. `gpt_config` is therefore stripped out
