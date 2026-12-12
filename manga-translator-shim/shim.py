@@ -353,11 +353,57 @@ def include_template() -> bool:
     except Exception:  # noqa: BLE001 - an image without that class keeps working, sans glossary
         return False
 
+_SEGMENT_RESIDUE_RE = re.compile(r'^\s*[>\\|｜＞]+')
+
+
+def strip_segment_residue(text: str) -> str:
+    """Drop translator segment-marker residue from a translation's head.
+
+    Measured 2026-12-12 on the deployed image (raw response captured in-process): the LLM
+    sometimes doubles a segment prefix ('<|6>>I felt like...'), and MIT's split on '<|\\d+|>'
+    leaves the extra '>' (occasionally '|') at the head of every later segment, where it
+    renders verbatim. Dialogue essentially never starts with '>' or '|', so stripping a
+    leading run of them is safe; interior '>' characters are untouched.
+    """
+    return _SEGMENT_RESIDUE_RE.sub('', text).strip()
+
+
+def install_segment_residue_strip() -> bool:
+    """Wrap CustomOpenAiTranslator._translate so every returned line is residue-stripped.
+
+    Same pattern as include_template() above: the class is upstream's, the shim only
+    narrows its output. Guarded the same way - an image without the class keeps working.
+    """
+    try:
+        from manga_translator.translators.custom_openai import CustomOpenAiTranslator
+    except Exception:  # noqa: BLE001
+        return False
+    orig_translate = CustomOpenAiTranslator._translate
+
+    async def _translate_stripped(self, from_lang, to_lang, queries):
+        out = await orig_translate(self, from_lang, to_lang, queries)
+        return [strip_segment_residue(t) for t in out]
+
+    CustomOpenAiTranslator._translate = _translate_stripped
+    return True
+
+
+install_segment_residue_strip()
+
 DEFAULT_CONFIG = {"translator": {"translator": os.environ.get('MT_TRANSLATOR', 'sugoi'),
                                   "target_lang": os.environ.get('MT_TARGET_LANG', 'ENG'),
                                   # Absent unless a glossary exists, which is what keeps every
                                   # stored page's cache key valid while this feature ships.
-                                  **glossary_config()}}
+                                  **glossary_config()},
+                  # Measured 2026-12-12 (same 5-page set, per-request A/B): the default
+                  # minimum font (~10px at 836x1200) renders long bubbles microscopically,
+                  # and hyphenation splits words mid-bubble ('Christ-\nmas'). A 16px floor
+                  # with no hyphenation and no font border kept every tested bubble legible
+                  # and inside its outline. Changing this re-keys the cache; the previous
+                  # default is in LEGACY_CONFIGS so stored pages keep serving (see there).
+                  "render": {"font_size_minimum": 16,
+                             "no_hyphenation": True,
+                             "disable_font_border": True}}
 
 # --- previous-page context (homelab#538) ---------------------------------------------------
 #
@@ -659,6 +705,10 @@ def read_entry(key: str) -> bytes | None:
 # A hit under the requested config always wins; these are only a fallback.
 LEGACY_CONFIGS: list[dict] = [
     {"translator": {"translator": "sugoi", "target_lang": "ENG"}},
+    # The pre-render-defaults custom_openai config (without the render section added
+    # 2026-12-12). key_config() strips gpt_config, so this literal keys identically to
+    # what production stored under MT_TRANSLATOR=custom_openai before the render change.
+    {"translator": {"translator": "custom_openai", "target_lang": "ENG"}},
 ]
 
 def candidate_configs(cfg: dict, allow_legacy: bool = True) -> list[dict]:
