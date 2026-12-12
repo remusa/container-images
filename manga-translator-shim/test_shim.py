@@ -299,11 +299,15 @@ class TestLegacyFallback(unittest.TestCase):
 
     def test_a_legacy_config_equal_to_the_request_is_not_looked_up_twice(self):
         # Dedup is what stops the inert list from costing a second cache stat per page. Asserted
-        # against the legacy config itself, not DEFAULT_CONFIG: the default now moves with
+        # against a legacy config itself, not DEFAULT_CONFIG: the default now moves with
         # MT_TRANSLATOR, so asking "is the default still sugoi?" only tested the deployment.
+        # The list grows as defaults move on (render defaults added 2026-12-12), so assert the
+        # property - the request's own config appears exactly once - not a fixed length.
         legacy = shim.LEGACY_CONFIGS[0] if shim.LEGACY_CONFIGS else CFG_ENG
-        self.assertEqual(len(shim.candidate_configs(legacy)), 1)
-        self.assertEqual(len(shim.candidate_configs(self.NEW)), 2)
+        cands = shim.candidate_configs(legacy)
+        self.assertEqual(cands[0], legacy)
+        self.assertEqual(len([c for c in cands if c == legacy]), 1)
+        self.assertEqual(len(shim.candidate_configs(self.NEW)), len(shim.LEGACY_CONFIGS) + 1)
 
 
 class TestSecondaryFallback(unittest.TestCase):
@@ -1904,3 +1908,36 @@ class TestRefresh(unittest.TestCase):
                              headers={'X-Translate-Refresh': '1'})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertTrue(seen.get('refresh'), '/prewarm dropped the refresh header')
+
+
+class TestSegmentResidue(unittest.TestCase):
+    """The LLM sometimes doubles a segment prefix ('<|6>>text'); MIT's split on
+    '<|\\d+|>' then leaves the extra '>' at the head of every later segment, and it
+    renders verbatim. Measured on real pages 2026-12-12 (raw response captured
+    in-process): segments 1-5 clean, 6+ prefixed with '>'. The shim strips that
+    residue off each translation before MIT renders it."""
+
+    def test_doubled_prefix_residue_is_stripped(self):
+        self.assertEqual(shim.strip_segment_residue('>I felt like shooting them.'),
+                         'I felt like shooting them.')
+
+    def test_repeated_residue_is_stripped(self):
+        self.assertEqual(shim.strip_segment_residue('>>Double'), 'Double')
+
+    def test_pipe_residue_is_stripped(self):
+        self.assertEqual(shim.strip_segment_residue('|>Pipe'), 'Pipe')
+
+    def test_leading_space_then_residue(self):
+        self.assertEqual(shim.strip_segment_residue('  >Indented'), 'Indented')
+
+    def test_clean_text_unchanged(self):
+        self.assertEqual(shim.strip_segment_residue('Clean text.'), 'Clean text.')
+
+    def test_inner_greater_than_survives(self):
+        self.assertEqual(shim.strip_segment_residue('>a > b'), 'a > b')
+
+    def test_residue_only_becomes_empty(self):
+        self.assertEqual(shim.strip_segment_residue('>>'), '')
+
+    def test_fullwidth_residue_is_stripped(self):
+        self.assertEqual(shim.strip_segment_residue('＞全角'), '全角')

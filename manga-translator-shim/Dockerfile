@@ -7,6 +7,25 @@
 FROM zyddnys/manga-image-translator:main
 
 WORKDIR /app
+
+# Upstream's post-translation punctuation blocks (two copies in manga_translator.py)
+# FORCE every curly apostrophe to 」 (replace_items ["」", "’"] applied unconditionally),
+# so real pages rendered "That」s" / "don」t" (measured 2026-12-12, raw translation
+# strings dumped in-process). Remove the two apostrophe entries from both copies; the
+# bracket-pair corrections stay. Fails the build if upstream moves - re-check before
+# re-adding them.
+RUN python3 -c "
+import io
+p = '/app/manga_translator/manga_translator.py'
+s = io.open(p, encoding='utf-8').read()
+for frag in ('[\"\u300c\", \"\u2018\"],', '[\"\u300d\", \"\u2019\"],'):
+    whole = '            ' + frag + '\n'
+    assert s.count(whole) == 2, frag
+    s = s.replace(whole, '')
+io.open(p, 'w', encoding='utf-8').write(s)
+print('removed upstream forced apostrophe replacements')
+"
+
 COPY shim.py /app/shim.py
 # The cache tests ship with the image so they can be run where the dependencies exist:
 #   docker exec manga-image-translator python -m unittest test_shim -v
