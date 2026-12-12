@@ -240,6 +240,55 @@ class TestOnlyIfCached(unittest.TestCase):
         self.assertEqual(shim.cache_key(b'page', shim.effective_config({})),
                          shim.cache_key(b'page', shim.DEFAULT_CONFIG))
 
+class TestGlossaryInjection(unittest.TestCase):
+    """A custom_openai request with no gpt_config of its own must still get the deployment's
+    glossary. Measured 2026-12-12: without it the translator falls back to the class-default
+    system template (1608 chars, no terminology block); with the deployment mt-gpt.yaml it is
+    1808 chars with the MANDATORY TERMINOLOGY block. The library viewer's shared config shape
+    (and ComicRead's) carries no gpt_config, so both silently lost the glossary.
+    """
+
+    VIEWER = {'translator': {'translator': 'custom_openai', 'target_lang': 'ENG'},
+              'render': {'direction': 'auto'}}
+
+    def setUp(self):
+        self._saved = shim._DEPLOY_GPT_CONFIG
+        shim._DEPLOY_GPT_CONFIG = '/app/result/mt-gpt.yaml'
+
+    def tearDown(self):
+        shim._DEPLOY_GPT_CONFIG = self._saved
+
+    def test_custom_openai_without_gpt_config_gains_the_deployments(self):
+        out = shim.effective_config(dict(self.VIEWER))
+        self.assertEqual(out['translator']['gpt_config'], '/app/result/mt-gpt.yaml')
+        self.assertEqual(out['translator']['translator'], 'custom_openai')
+        self.assertEqual(out['render'], {'direction': 'auto'})
+
+    def test_explicit_gpt_config_is_left_alone(self):
+        cfg = {'translator': {'translator': 'custom_openai', 'target_lang': 'ENG',
+                              'gpt_config': '/somewhere/else.yaml'}}
+        self.assertIs(shim.effective_config(cfg), cfg)
+
+    def test_other_translators_are_left_alone(self):
+        cfg = {'translator': {'translator': 'sugoi', 'target_lang': 'ENG'}}
+        self.assertIs(shim.effective_config(cfg), cfg)
+
+    def test_no_glossary_no_injection(self):
+        shim._DEPLOY_GPT_CONFIG = None
+        cfg = dict(self.VIEWER)
+        self.assertIs(shim.effective_config(cfg), cfg)
+
+    def test_cache_key_is_unchanged_by_the_injection(self):
+        # key_config strips gpt_config, so gaining one must not re-key a single stored page.
+        self.assertEqual(shim.cache_key(b'page', shim.effective_config(dict(self.VIEWER))),
+                         shim.cache_key(b'page', dict(self.VIEWER)))
+
+    def test_caller_dict_is_not_mutated(self):
+        cfg = {'translator': {'translator': 'custom_openai', 'target_lang': 'ENG'}}
+        shim.effective_config(cfg)
+        self.assertNotIn('gpt_config', cfg['translator'])
+
+
 class TestLegacyFallback(unittest.TestCase):
     """Swapping the translator must not strand the pages the previous one translated.
 
