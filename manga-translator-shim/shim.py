@@ -1436,6 +1436,42 @@ def vram_info() -> dict | None:
     return {'used_mb': round((total - free) / 1048576), 'total_mb': round(total / 1048576)}
 
 
+def _fatal_cuda(exc: BaseException) -> bool:
+    """True for the one CUDA failure a live process never recovers from: cudaErrorUnknown.
+
+    Measured 2026-12-12 on apollo: the peer's context wedged across S3 sleep/resume cycles and
+    every subsequent translate failed `CUDA error: unknown error` (cudaErrorUnknown) in the
+    detector load, for six days, until the process was restarted by hand. The context is dead;
+    no retry, unload or reload inside the same process revives it. Deliberately narrow: OOM is
+    recoverable (unload and retry) and ordinary per-page failures must not kill the peer."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return 'cudaerrorunknown' in text or ('cuda' in text and 'unknown error' in text)
+
+
+def _start_exit_timer() -> None:
+    """Exit the process shortly after the error response has been sent.
+
+    Separate so tests can capture the scheduling without exiting. os._exit, not a graceful
+    shutdown: the CUDA context is wedged and uvicorn teardown would run more of it. The peer's
+    gpu-serve.bat restarts the process (bounded), which is the actual recovery."""
+    import threading
+    threading.Timer(3.0, lambda: os._exit(3)).start()
+
+
+def _schedule_exit_on_fatal_cuda(exc: BaseException) -> None:
+    """Exit on a fatal CUDA error, but only where the deployment opted in.
+
+    MT_EXIT_ON_CUDA_ERROR is set by the GPU peer's gpu-serve.bat (and its restart loop is the
+    recovery). The CPU front shim never sets it: there, limping is correct - its health probe
+    reports the peer wedged, and a front-door exit would take the reader's backend down with
+    the peer."""
+    if not _fatal_cuda(exc):
+        return
+    if os.environ.get('MT_EXIT_ON_CUDA_ERROR', '').lower() not in ('1', 'true', 'yes'):
+        return
+    _start_exit_timer()
+
+
 @app.on_event("startup")
 async def _on_startup():
     """Kick off the peer probe and the queue worker. Done here rather than at import so a test import does not spawn them."""
@@ -1617,6 +1653,7 @@ async def translate_with_form(request: Request):
     try:
         png, cached, src = await run(image_bytes, cfg, legacy_fallback_allowed(request))
     except Exception as exc:  # noqa: BLE001 - surface the reason to the caller
+        _schedule_exit_on_fatal_cuda(exc)   # wedged CUDA context: exit after answering (homelab#765)
         return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
     return Response(content=png, media_type=media_type(png),
                     headers={"X-Translate-Cache": "hit" if cached else "miss",
@@ -1658,6 +1695,7 @@ async def translate_stream(request: Request):
         try:
             png, _, _src = await run(image_bytes, cfg, allow_legacy)
         except Exception as exc:  # noqa: BLE001
+            _schedule_exit_on_fatal_cuda(exc)   # wedged CUDA context: exit after answering (homelab#765)
             yield frame(2, f"{type(exc).__name__}: {exc}".encode())
             return
         # run() returns whatever the store holds (WebP once cached); the stream must be PNG
@@ -1701,6 +1739,7 @@ async def translate(request: Request):
                         headers={"X-Translate-Cache": "hit" if cached else "miss",
                                  "X-Translate-Translator": translator_of(src)})
     except Exception as exc:  # noqa: BLE001 - surface the reason to the caller
+        _schedule_exit_on_fatal_cuda(exc)   # wedged CUDA context: exit after answering (homelab#765)
         return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
 
 @app.post("/cache/put")

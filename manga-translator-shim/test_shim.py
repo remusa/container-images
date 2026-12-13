@@ -1445,6 +1445,63 @@ class TestGpuStatus(unittest.TestCase):
         self.assertTrue(ctl['unload'])
 
 
+class TestCudaExit(unittest.TestCase):
+    """Exit-on-wedge (homelab#765): a CUDA context that reports cudaErrorUnknown never recovers
+    in-process - measured 2026-12-12, six days of HTTP 500s until a manual restart. The peer
+    therefore exits on that one error (its gpu-serve.bat restarts it, bounded), instead of
+    limping. Gated by MT_EXIT_ON_CUDA_ERROR, set only in the peer's bat: the CPU front shim
+    must never exit on a translation error, and neither must a test process."""
+
+    def setUp(self):
+        self.addCleanup(setattr, shim, '_start_exit_timer', shim._start_exit_timer)
+        self.timers = []
+        shim._start_exit_timer = lambda: self.timers.append(1)
+
+    def _patched_env(self, value):
+        had = 'MT_EXIT_ON_CUDA_ERROR' in os.environ
+        old = os.environ.get('MT_EXIT_ON_CUDA_ERROR')
+
+        def restore():
+            if had:
+                os.environ['MT_EXIT_ON_CUDA_ERROR'] = old
+            else:
+                os.environ.pop('MT_EXIT_ON_CUDA_ERROR', None)
+
+        self.addCleanup(restore)
+        if value is None:
+            os.environ.pop('MT_EXIT_ON_CUDA_ERROR', None)
+        else:
+            os.environ['MT_EXIT_ON_CUDA_ERROR'] = value
+
+    def test_the_measured_wedge_error_is_fatal(self):
+        exc = RuntimeError("CUDA error: unknown error\nSearch for `cudaErrorUnknown' in "
+                           "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html")
+        self.assertTrue(shim._fatal_cuda(exc))
+
+    def test_torch_accelerator_error_type_is_fatal(self):
+        class AcceleratorError(Exception):
+            pass
+        self.assertTrue(shim._fatal_cuda(AcceleratorError('cudaErrorUnknown')))
+
+    def test_other_errors_are_not_fatal(self):
+        """OOM is recoverable (unload/retry) and ordinary translation failures are per-page;
+        exiting on either would turn a bad page into a dead peer."""
+        self.assertFalse(shim._fatal_cuda(ValueError('bad image')))
+        self.assertFalse(shim._fatal_cuda(RuntimeError('CUDA error: out of memory')))
+        self.assertFalse(shim._fatal_cuda(RuntimeError('MissingAPIKeyException')))
+
+    def test_exit_is_scheduled_only_when_fatal_and_enabled(self):
+        exc = RuntimeError('CUDA error: unknown error (cudaErrorUnknown)')
+        self._patched_env(None)
+        shim._schedule_exit_on_fatal_cuda(exc)
+        self.assertEqual(self.timers, [], 'no env opt-in, no exit - the front shim must limp')
+        self._patched_env('1')
+        shim._schedule_exit_on_fatal_cuda(ValueError('nope'))
+        self.assertEqual(self.timers, [], 'non-fatal error never exits, even when enabled')
+        shim._schedule_exit_on_fatal_cuda(exc)
+        self.assertEqual(len(self.timers), 1)
+
+
 class TestShimFingerprint(unittest.TestCase):
     """The guard against half-deployed shims.
 
