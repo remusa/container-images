@@ -636,6 +636,15 @@ CACHE_MAX_BYTES = int(os.environ.get('MT_CACHE_MAX_BYTES', str(20 * 1024 ** 3)))
 CACHE_QUALITY = int(os.environ.get('MT_CACHE_QUALITY', '90'))
 
 
+def _use_gpu_env() -> bool:
+    """Whether THIS deployment is configured to expect CUDA (MT_USE_GPU=1, set only on the peer).
+
+    Read at call time, not import: the env is fixed for a process's life, and tests can pin it.
+    Health uses the same answer to decide whether a dead CUDA runtime is a verdict (`cuda_ok`
+    false) or simply not this host's question (null) - see cuda_ok in /health."""
+    return os.environ.get('MT_USE_GPU', '').lower() in ('1', 'true', 'yes')
+
+
 def get_translator() -> MangaTranslator:
     """Build the translator once, with the parameters its constructor actually requires.
 
@@ -649,7 +658,7 @@ def get_translator() -> MangaTranslator:
             # Env-driven so the same image runs on the CPU box and, for a benchmark or a batch job,
             # on a CUDA host. Hard-coded False was right when this only ever ran on arrstack (a VM
             # with no GPU) and wrong the moment the question became "how much faster is the 5070 Ti".
-            'use_gpu': os.environ.get('MT_USE_GPU', '').lower() in ('1', 'true', 'yes'),
+            'use_gpu': _use_gpu_env(),
             'verbose': False,
             'kernel_size': 3,
             'batch_size': 1,
@@ -1042,6 +1051,8 @@ async def probe_gpu() -> dict:
 
       online      service answers and its models are loaded  -> a page costs ~5-7 s
       loading     service answers but models are cold        -> the FIRST page costs ~110 s
+      wedged      service answers, models loaded, but its CUDA runtime no longer answers
+                  (cuda_ok false) -> every translate 500s; needs a process restart, not a wake
       no-service  the PC is up (SSH answers) but the GPU is not listening -> wrong OS boot, or the
                   service is stopped; waking it would achieve nothing
       offline     not even SSH answers                       -> asleep or powered off
@@ -1070,9 +1081,24 @@ async def probe_gpu() -> dict:
                 'detail': f'busy ({type(exc).__name__})'}
     # `models_loaded`, not `ready`: after an unload ready is still true, and calling that online
     # would promise a 5 s page for the one case that costs 110 s.
+    #
+    # `cuda_ok` outranks both (2026-12-12): apollo's peer ran six days across S3 resumes, its CUDA
+    # context wedged, and every translate returned HTTP 500 cudaErrorUnknown while ready +
+    # models_loaded stayed true - so the pill said online and the viewer queued GPU jobs into a
+    # context that could not run a page. cuda_ok false is that state, named. Absent (a peer still
+    # on the pre-fix shim) means unknown, never wedged: the old verdict stands until push-peer.sh
+    # syncs the peer (homelab#764).
+    peer_cuda = body.get('cuda_ok')
+    if peer_cuda is False:
+        state, detail = 'wedged', 'CUDA runtime is not answering'
+    elif body.get('ready') and body.get('models_loaded'):
+        state, detail = 'online', ''
+    else:
+        state, detail = 'loading', ''
     peer_sha = body.get('shim_sha') or ''
-    return {'state': 'online' if (body.get('ready') and body.get('models_loaded')) else 'loading',
-            'checked': time.time(), 'vram': body.get('vram'), 'detail': '',
+    return {'state': state,
+            'checked': time.time(), 'vram': body.get('vram'), 'detail': detail,
+            'cuda_ok': peer_cuda,
             # The peer's own capabilities travel with its health answer, because the reader talks to
             # THIS shim and must be told what the PEER can do. Reporting the local host's flags here
             # would advertise "sleep" on the box that cannot be slept.
@@ -1434,6 +1460,7 @@ async def health():
     name = DEFAULT_CONFIG["translator"]["translator"]
     langs = _supported_languages(name)
     stored, cap = cache_usage()
+    vram = vram_info()
     return {"ok": True, "ready": _translator is not None, "cached": cached,
             "cached_mb": round(stored / 1048576, 1), "cap_mb": round(cap / 1048576),
             "format": "webp", "quality": CACHE_QUALITY,
@@ -1458,7 +1485,14 @@ async def health():
             # What the CONTROLS can actually do, so one is never offered that cannot work. `wake` is
             # ours (a broadcast); the other two act on the peer, so its answer wins when there is one.
             "controls": effective_controls(),
-            "vram": vram_info()}
+            # Whether the CUDA runtime answers at all, on a host configured to expect one. This
+            # is the probe 2026-12-12 proved /health needed: a wedged CUDA context (six days,
+            # many S3 resumes) left ready+models_loaded true and every translate HTTP 500
+            # cudaErrorUnknown, while the only honest field, vram, was null because vram_info()
+            # swallows the exception. null = this deployment expects no GPU (the CPU front
+            # shim), so no verdict is offered rather than a false fault.
+            "cuda_ok": (vram is not None) if _use_gpu_env() else None,
+            "vram": vram}
 
 
 def cache_usage() -> tuple[int, int]:

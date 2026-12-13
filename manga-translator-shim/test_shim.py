@@ -1314,6 +1314,86 @@ class TestGpuStatus(unittest.TestCase):
         shim._translator = None
         self.assertFalse(shim.models_loaded())
 
+    def _patched_vram(self, value):
+        self.addCleanup(setattr, shim, 'vram_info', shim.vram_info)
+        shim.vram_info = lambda: value
+
+    def _patched_use_gpu_env(self, value):
+        had = 'MT_USE_GPU' in os.environ
+        old = os.environ.get('MT_USE_GPU')
+
+        def restore():
+            if had:
+                os.environ['MT_USE_GPU'] = old
+            else:
+                os.environ.pop('MT_USE_GPU', None)
+
+        self.addCleanup(restore)
+        if value is None:
+            os.environ.pop('MT_USE_GPU', None)
+        else:
+            os.environ['MT_USE_GPU'] = value
+
+    def test_cuda_ok_is_no_verdict_when_this_host_expects_no_gpu(self):
+        """The front shim in its container has no GPU and MT_USE_GPU unset: cuda_ok must be
+        null (no verdict), not false - false would read as a fault on a healthy CPU host."""
+        self._patched_use_gpu_env(None)
+        self._patched_vram({'used_mb': 1, 'total_mb': 2})
+        self.assertIsNone(self.client.get('/health').json()['cuda_ok'])
+
+    def test_cuda_ok_true_when_gpu_expected_and_the_runtime_answers(self):
+        self._patched_use_gpu_env('1')
+        self._patched_vram({'used_mb': 1239, 'total_mb': 16276})
+        self.assertTrue(self.client.get('/health').json()['cuda_ok'])
+
+    def test_cuda_ok_false_is_the_wedged_peer_signature(self):
+        """2026-12-12 measured live: apollo's shim ran for six days across S3 resumes, its CUDA
+        context wedged (every translate: AcceleratorError cudaErrorUnknown), yet /health said
+        ready+models_loaded and the front shim reported the peer online. The one honest signal
+        present was vram:null - vram_info() swallowing the CUDA exception. cuda_ok names it."""
+        self._patched_use_gpu_env('1')
+        self._patched_vram(None)
+        self.assertFalse(self.client.get('/health').json()['cuda_ok'])
+
+    def _probe_with_peer(self, body):
+        async def fake_tcp(host, port, timeout):
+            return True          # something is listening
+
+        async def fake_health():
+            return body
+
+        self.addCleanup(setattr, shim, '_tcp_open', shim._tcp_open)
+        self.addCleanup(setattr, shim, '_peer_health', shim._peer_health)
+        shim._tcp_open = fake_tcp
+        shim._peer_health = fake_health
+        return asyncio.run(shim.probe_gpu())
+
+    def test_a_peer_with_a_dead_cuda_runtime_is_wedged_not_online(self):
+        """ready+models_loaded used to be sufficient for online - exactly the 2026-12-12 lie.
+        A peer that answers health but reports cuda_ok false gets its own state, so the pill
+        and the queue stop promising 5 s pages from a context that 500s every translate."""
+        st = self._probe_with_peer({'ready': True, 'models_loaded': True, 'cuda_ok': False,
+                                     'vram': None, 'shim_sha': shim.SHIM_SHA})
+        self.assertEqual(st['state'], 'wedged')
+        self.assertFalse(st['cuda_ok'])
+
+    def test_an_old_peer_without_cuda_ok_keeps_the_previous_verdict(self):
+        """Back-compat: a peer still running the pre-fix shim has no cuda_ok field. Absence is
+        unknown, not wedged - the verdict improves the moment push-peer.sh syncs it (#764)."""
+        st = self._probe_with_peer({'ready': True, 'models_loaded': True,
+                                     'vram': {'used_mb': 1, 'total_mb': 2},
+                                     'shim_sha': shim.SHIM_SHA})
+        self.assertEqual(st['state'], 'online')
+        self.assertIsNone(st['cuda_ok'])
+
+    def test_cuda_ok_true_does_not_skip_the_models_loaded_check(self):
+        """cuda_ok only removes the wedged case; cold models are still a ~110 s first page."""
+        st = self._probe_with_peer({'ready': True, 'models_loaded': False, 'cuda_ok': True,
+                                     'vram': {'used_mb': 1, 'total_mb': 2},
+                                     'shim_sha': shim.SHIM_SHA})
+        self.assertEqual(st['state'], 'loading')
+        self.assertTrue(st['cuda_ok'])
+
     def test_an_unanswering_peer_cannot_be_asked_to_unload_or_sleep(self):
         self.addCleanup(setattr, shim, 'CONTROL_TOKEN', shim.CONTROL_TOKEN)
         shim.CONTROL_TOKEN = 'ctl'
