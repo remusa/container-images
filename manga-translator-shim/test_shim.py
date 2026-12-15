@@ -346,6 +346,57 @@ class TestLegacyFallback(unittest.TestCase):
         r = self._ask(fallback='0')
         self.assertEqual(r.status_code, 204, 'fallback: 0 must not answer from the old config')
 
+    # The viewer's explicit five-key config, before and after the render defaults landed
+    # (library-viewer aeb26e8, 2026-12-11). That change re-keyed every viewer page: the
+    # stored pages are still on disk under the old render shape, invisible to a request
+    # naming the new one. LEGACY_CONFIGS alone cannot serve them - it holds only the
+    # minimal translator-only shapes the shim's own DEFAULT_CONFIG clients used.
+    def _viewer(self, translator, render):
+        return {
+            'detector': {'detector': 'ctd', 'detection_size': '1536',
+                         'box_threshold': 0.7, 'unclip_ratio': 2.3},
+            'render': render,
+            'translator': {'translator': translator, 'target_lang': 'ENG'},
+            'inpainter': {'inpainter': 'lama_large', 'inpainting_size': '2048'},
+            'mask_dilation_offset': 30,
+        }
+
+    OLD_VIEWER_RENDER = {'direction': 'auto'}
+    NEW_VIEWER_RENDER = {'direction': 'auto', 'font_size_minimum': 16,
+                         'no_hyphenation': True, 'disable_font_border': True}
+
+    def test_old_viewer_sugoi_page_is_served_to_a_new_viewer_request(self):
+        old = self._viewer('sugoi', self.OLD_VIEWER_RENDER)
+        shim.write_cache(shim.cache_path(shim.cache_key(b'page', old)), _png_bytes(62, 92))
+        new = self._viewer('custom_openai', self.NEW_VIEWER_RENDER)
+        hit, src = shim.read_entry_for(b'page', new)
+        self.assertIsNotNone(hit, 'the pre-render-defaults viewer entry was orphaned')
+        self.assertEqual(src, old)
+        self.assertEqual(shim.translator_of(src), 'sugoi')
+
+    def test_old_viewer_custom_page_is_served_after_the_render_change(self):
+        old = self._viewer('custom_openai', self.OLD_VIEWER_RENDER)
+        shim.write_cache(shim.cache_path(shim.cache_key(b'page', old)), _png_bytes(63, 93))
+        new = self._viewer('custom_openai', self.NEW_VIEWER_RENDER)
+        hit, src = shim.read_entry_for(b'page', new)
+        self.assertIsNotNone(hit, 'the pre-render-defaults viewer entry was orphaned')
+        self.assertEqual(src, old)
+
+    def test_new_viewer_config_wins_over_the_old_viewer_page(self):
+        old = self._viewer('sugoi', self.OLD_VIEWER_RENDER)
+        shim.write_cache(shim.cache_path(shim.cache_key(b'page', old)), _png_bytes(62, 92))
+        new = self._viewer('custom_openai', self.NEW_VIEWER_RENDER)
+        shim.write_cache(shim.cache_path(shim.cache_key(b'page', new)), _png_bytes(64, 94))
+        hit, src = shim.read_entry_for(b'page', new)
+        self.assertEqual(src, new)
+        self.assertEqual(PILImage.open(io.BytesIO(hit)).size, (64, 94))
+
+    def test_fallback_off_misses_the_old_viewer_page(self):
+        old = self._viewer('sugoi', self.OLD_VIEWER_RENDER)
+        shim.write_cache(shim.cache_path(shim.cache_key(b'page', old)), _png_bytes(62, 92))
+        new = self._viewer('custom_openai', self.NEW_VIEWER_RENDER)
+        self.assertIsNone(shim.read_entry_for(b'page', new, allow_legacy=False)[0])
+
     def test_a_legacy_config_equal_to_the_request_is_not_looked_up_twice(self):
         # Dedup is what stops the inert list from costing a second cache stat per page. Asserted
         # against a legacy config itself, not DEFAULT_CONFIG: the default now moves with
