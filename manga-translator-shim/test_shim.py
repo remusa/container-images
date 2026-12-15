@@ -1245,7 +1245,9 @@ class TestGpuTimeouts(unittest.TestCase):
 
     def test_connect_fails_fast_and_read_still_allows_a_cold_start(self):
         self.assertLessEqual(shim.GPU_CONNECT_TIMEOUT, 10)
-        self.assertGreaterEqual(shim.GPU_TIMEOUT, 120)
+        # 900 (homelab#858): dense LLM pages legitimately exceed the old 300 s default - the
+        # floor is pinned at the deployed value so a default change fails here first.
+        self.assertGreaterEqual(shim.GPU_TIMEOUT, 900)
         t = httpx.Timeout(shim.GPU_TIMEOUT, connect=shim.GPU_CONNECT_TIMEOUT)
         self.assertEqual(t.connect, shim.GPU_CONNECT_TIMEOUT)
         self.assertEqual(t.read, shim.GPU_TIMEOUT)

@@ -590,9 +590,12 @@ CACHE_PUT_MAX_BYTES = int(os.environ.get('MT_CACHE_PUT_MAX_BYTES', str(32 * 1024
 # never depends on it being awake.
 GPU_URL = os.environ.get('MT_GPU_URL', '').rstrip('/')
 # A cold GPU page is ~7 s, but apollo may be waking from sleep and loading torch for the first time
-# (measured ~40 s to a listening port). Long enough for that, short enough that a reader whose
-# click is waiting on a dead host gets an answer instead of a hung request.
-GPU_TIMEOUT = float(os.environ.get('MT_GPU_TIMEOUT', '300'))
+# (measured ~40 s to a listening port). The read timeout is 900 s (was 300): measured 2026-12-14
+# (homelab#858) every bulk-queued gpu gallery had a page exceeding 300 s, so queue jobs aborted
+# wholesale with the peer up and healthy (homelab#856 estate entry). A dead peer still fails at
+# CONNECT (5 s below); the read timeout only bounds how long a genuinely slow page may take -
+# the peer's own translator timeout is 999 s, so anything under that can legitimately finish.
+GPU_TIMEOUT = float(os.environ.get('MT_GPU_TIMEOUT', '900'))
 # The CONNECT timeout is separate and much shorter, and it is the one that matters in practice.
 # Measured 2026-11-05: with apollo awake but the service stopped, Windows silently DROPS the SYN
 # (its firewall drops rather than resets a port with no listener), so the connect sits there until
