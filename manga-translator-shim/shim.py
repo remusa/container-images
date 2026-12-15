@@ -725,12 +725,45 @@ LEGACY_CONFIGS: list[dict] = [
     {"translator": {"translator": "custom_openai", "target_lang": "ENG"}},
 ]
 
+def _derived_legacy_configs(cfg: dict) -> list[dict]:
+    """Viewer-shaped variants of the requested config that older builds stored pages under.
+
+    WHY DERIVE, NOT LIST: the library viewer sends an explicit five-key config, so a render
+    change there re-keys its pages without touching this shim's DEFAULT_CONFIG at all - the
+    2026-12-11 render defaults did exactly that, orphaning every page the viewer had stored
+    (135/135 for nh:499099, still on disk, invisible). LEGACY_CONFIGS cannot serve them: it
+    holds only the minimal translator-only shapes. A hard-coded list would need an entry per
+    (render shape x translator x language) and rot on the next viewer change; deriving from
+    the request covers every language the viewer can name. Only two shapes ever shipped:
+    render reduced to {direction: auto} (pre-2026-12-11) and no render section at all. The
+    translator name is part of the key and the eras disagree on it (sugoi was hard-coded in
+    the viewer until 2026-12-05, custom_openai after), so both names are tried - the same
+    cross-translator fallback LEGACY_CONFIGS already applies to the minimal shapes.
+    X-Translate-Fallback: 0 still disables all of it (allow_legacy=False).
+    """
+    if not isinstance(cfg, dict) or 'render' not in cfg:
+        return []
+    renderauto = json.loads(json.dumps(cfg))
+    renderauto['render'] = {'direction': 'auto'}
+    norender = json.loads(json.dumps(cfg))
+    del norender['render']
+    variants = [renderauto, norender]
+    translator = cfg.get('translator')
+    name = translator.get('translator') if isinstance(translator, dict) else None
+    if name in ('sugoi', 'custom_openai'):
+        other = 'custom_openai' if name == 'sugoi' else 'sugoi'
+        for variant in (renderauto, norender):
+            swapped = json.loads(json.dumps(variant))
+            swapped['translator']['translator'] = other
+            variants.append(swapped)
+    return variants
+
 def candidate_configs(cfg: dict, allow_legacy: bool = True) -> list[dict]:
     """Configs to try, in order: the one asked for, then the legacy ones (deduplicated)."""
     out = [cfg]
     if allow_legacy:
         seen = {json.dumps(cfg, sort_keys=True)}
-        for legacy in LEGACY_CONFIGS:
+        for legacy in _derived_legacy_configs(cfg) + LEGACY_CONFIGS:
             sig = json.dumps(legacy, sort_keys=True)
             if sig not in seen:
                 seen.add(sig)
