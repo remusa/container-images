@@ -1,0 +1,142 @@
+Downstream homelab patch: curl transport + defensive question parsing
+=====================================================================
+
+Why: Quora blocks Node clients by TLS fingerprint. Measured 2026-12-17 from
+vulcan and minerva egress against
+https://www.quora.com/Do-people-even-still-use-Quora-in-2026:
+
+  axios / fetch / https.get / node http2, browser UA + Accept
+  + Sec-Fetch-* headers ................................ 403 (or 301)
+  curl 8.23 (OpenSSL 3.5.9, macOS and Linux), same headers .. 200
+
+Quetre maps 403/429 to "Quora is rate limiting this instance" (503); upstream
+issue zyachel/quetre#142 has been open since 2025-01.
+
+What:
+  utils/getAxiosInstance.js - axios client replaced by a curl subprocess with
+    the same .get() shape, so no fetcher changes; non-2xx still throws with
+    err.response.status, which answersFetcher maps to 404/503 as before.
+  fetchers/getAnswers.js - the page served to curl is the lighter non-JS
+    variant: question.topics and bottomRelatedQuestionsInfo are absent, so
+    the .map() calls crash (TypeError: Cannot read properties of undefined).
+    Default them to [] instead.
+
+Known limits: topic and profile pages still fail (Quora 301s /topic/<x> to
+/<x> and 404s; that is an upstream URL-scheme break, not the transport), and
+/search is 410 Gone by design upstream.
+
+Drop this patch when upstream ships a working client.
+diff --git a/fetchers/getAnswers.js b/fetchers/getAnswers.js
+index fb36f72..66494f8 100644
+--- a/fetchers/getAnswers.js
++++ b/fetchers/getAnswers.js
+@@ -54,12 +54,12 @@ const getAnswers = async (slug, lang) => {
+     },
+     numAnswers: rawData.answerCount,
+     answers: ansArr,
+-    topics: rawData.question.topics.map(topicObj => ({
++    topics: (rawData.question.topics ?? []).map(topicObj => ({
+       tid: topicObj.tid,
+       name: topicObj.name,
+       url: quetrefy(topicObj.url),
+     })),
+-    relatedQuestions: rawData.related.map(questionObj => ({
++    relatedQuestions: (rawData.related ?? []).map(questionObj => ({
+       qid: questionObj.qid,
+       url: quetrefy(questionObj.url),
+       text: JSON.parse(questionObj.title).sections,
+diff --git a/utils/getAxiosInstance.js b/utils/getAxiosInstance.js
+index 8d464d3..9cbdd4d 100644
+--- a/utils/getAxiosInstance.js
++++ b/utils/getAxiosInstance.js
+@@ -1,31 +1,62 @@
+-////////////////////////////////////////////////////////
+-//                      IMPORTS
+-////////////////////////////////////////////////////////
+-import axios from 'axios';
++////////////////////////////////////////////////////////////
++//   DOWNSTREAM HOMELAB PATCH - not upstream code
++////////////////////////////////////////////////////////////
++// Quora answers 403/301 to Node's TLS fingerprint no matter
++// which headers are sent, while curl gets 200 (measured
++// 2026-12-17: node axios/fetch/https.get/http2 all blocked,
++// curl 8.23 with the same UA+Accept+Sec-Fetch headers 200).
++// Upstream zyachel/quetre#142 covers the resulting 503.
++//
++// getAxiosInstance is the only place quetre creates its
++// HTTP client, so this file replaces the axios transport
++// with curl - same .get() shape, so no fetcher changes.
++// Drop this patch if upstream ever ships a working client
++// or Quora stops fingerprinting.
++import { execFile } from 'node:child_process';
++import { promisify } from 'node:util';
+ 
+-////////////////////////////////////////////////////////
+-//                     FUNCTION
+-////////////////////////////////////////////////////////
+-/**
+- * @description an axios instance having base url already set
+- * @param {string} lang language to use. default is english.
+- * @returns AxiosInstance
+- */
+-const getAxiosInstance = (subdomain = 'www') =>
+-  axios.create({
+-    baseURL: `https://${subdomain}.quora.com`,
+-    // conditionally adding headers to the request config using ES6 spreading and short-circuiting
+-    headers: {
+-      ...(process.env.AXIOS_USER_AGENT && {
+-        'User-Agent': process.env.AXIOS_USER_AGENT,
+-      }),
+-      ...(process.env.ACCEPT && {
+-        Accept: process.env.ACCEPT,
+-      }),
+-    },
+-  });
++const exec = promisify(execFile);
++
++const DEFAULT_UA =
++  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
++const DEFAULT_ACCEPT =
++  'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
++
++const getAxiosInstance = (subdomain = 'www') => ({
++  async get(resourceStr) {
++    const url = `https://${subdomain}.quora.com/${resourceStr}`;
++    const args = [
++      '-sS',
++      '--compressed',
++      '--max-time',
++      '30',
++      '-A',
++      process.env.AXIOS_USER_AGENT || DEFAULT_UA,
++      '-H',
++      `Accept: ${process.env.ACCEPT || DEFAULT_ACCEPT}`,
++      '-H',
++      'Sec-Fetch-Mode: navigate',
++      '-H',
++      'Sec-Fetch-Site: none',
++      '-H',
++      'Upgrade-Insecure-Requests: 1',
++      // status goes to stdout after the body so non-2xx can be
++      // raised with a response.status, as answersFetcher expects
++      '-w',
++      '\n__STATUS__%{http_code}',
++      url,
++    ];
++    const { stdout } = await exec('curl', args, { maxBuffer: 64 * 1024 * 1024 });
++    const m = stdout.match(/\n__STATUS__(\d{3})$/);
++    const status = m ? Number(m[1]) : 0;
++    const data = m ? stdout.slice(0, m.index) : stdout;
++    if (status < 200 || status >= 300) {
++      const err = new Error(`request failed: HTTP ${status}`);
++      err.response = { status, data };
++      throw err;
++    }
++    return { data, status };
++  },
++});
+ 
+-////////////////////////////////////////////////////////
+-//                      EXPORTS
+-////////////////////////////////////////////////////////
+ export default getAxiosInstance;
