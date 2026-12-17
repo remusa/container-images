@@ -1,0 +1,73 @@
+name: libmedium
+
+# Unlike the other images this one does not track an upstream branch: upstream
+# has a single branch, it has been broken since 2024 (Cloudflare 403 -> panic ->
+# 502 on every post page; issues #47, #79), and the image carries a local patch.
+# The upstream pin lives in the Dockerfile, so the change signal is OUR commit
+# touching libmedium/, and the image tag is that commit's short sha.
+
+on:
+  push:
+    paths:
+      - "libmedium/**"
+      - ".github/workflows/libmedium.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: libmedium
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag by commit
+        id: tag
+        run: echo "tag=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: libmedium
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/remusa/libmedium:${{ steps.tag.outputs.tag }}
+            ghcr.io/remusa/libmedium:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Record the digest to pin
+        run: |
+          {
+            echo "### libmedium built"
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| container-images commit | \`$GITHUB_SHA\` |"
+            echo "| commit tag | \`${{ steps.tag.outputs.tag }}\` |"
+            echo "| **image digest** | \`${{ steps.build.outputs.digest }}\` |"
+            echo ""
+            echo "Pin in Nix:"
+            echo ""
+            echo '```nix'
+            echo "image = \"ghcr.io/remusa/libmedium@${{ steps.build.outputs.digest }}\";"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

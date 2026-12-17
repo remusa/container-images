@@ -3,19 +3,21 @@
 Locally-built images for the homelab, built on GitHub Actions instead of on the
 guests that run them.
 
-Three images live here. Each exists because upstream provides no usable registry
+Four images live here. Each exists because upstream provides no usable registry
 image. The first two were previously built **on the host that runs them** — first
 the arrstack VM, then LXC `arrstack-nix` (104) — which meant multi-GB base pulls
 and build caches landing on a 40 GB LXC rootfs; quetre has no upstream image at
-all (only unmaintained third-party Docker Hub builds).
+all (only unmaintained third-party Docker Hub builds); libmedium's upstream
+image is the same unpatched code that 502s on every post page.
 
 | image | why it exists | upstream |
 | --- | --- | --- |
 | `ghcr.io/remusa/grayjay` | Grayjay Desktop in server mode. Upstream ships an unversioned zip with no version or checksum endpoint; the zip's HTTP ETag is the only change signal. | <https://grayjay.app/> |
 | `ghcr.io/remusa/manga-translator-shim` | A REST endpoint layered on `zyddnys/manga-image-translator` for the library viewer's translate button. Upstream's image only speaks an internal pickled-executor API. | <https://github.com/zyddnys/manga-image-translator> |
 | `ghcr.io/remusa/quetre` | Quetre, the libre Quora front-end, run on minerva. Upstream publishes no image; release tags stop at v8.0.0 (2024-04), so the image is tagged by `main` HEAD commit. | <https://github.com/zyachel/quetre> |
+| `ghcr.io/remusa/libmedium` | LibMedium, the Medium front-end proxy, run on minerva. Upstream's Docker Hub image is unpatched: medium.com's Cloudflare challenge makes every post page 502, so this builds a pinned revision with a header patch. | <https://git.batsense.net/realaravinth/libmedium> |
 
-All three are **published public** on GHCR on purpose: the guests that pull them
+All four are **published public** on GHCR on purpose: the guests that pull them
 run no sops and hold no registry credentials, so an anonymous pull is the whole
 point.
 
@@ -37,6 +39,9 @@ actually changed, and exits without building if not:
   tags by that digest. It also rewrites `FROM …:main` to `FROM …@sha256:…` before
   building, so the shipped shim is pinned to the exact translator it was built
   against — the Dockerfile's own comment claimed this and the tag did not.
+- **libmedium** tracks nothing upstream: the revision is pinned in the Dockerfile
+  (upstream is broken and the image carries a patch), so it rebuilds only when
+  `libmedium/` or its workflow changes, tagged by our commit sha.
 
 Consumers pin by digest, so a rebuild of an image cannot change what a host runs
 until someone edits the pin.
