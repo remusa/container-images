@@ -30,6 +30,12 @@ WORKDIR /src
 RUN git clone https://git.batsense.net/realaravinth/libmedium . \
  && git checkout --detach "${LIBMEDIUM_REF}"
 
+# The pinned upstream lock still lists derive_more 0.99 and convert_case 0.4,
+# unused since Cargo.toml moved to derive_more 2.0; a current cargo refuses it
+# under --locked. This is the same file with only those dead entries removed
+# (`cargo update --workspace`, nothing else changed).
+COPY Cargo.lock /src/Cargo.lock
+
 COPY libmedium-headers.patch /tmp/libmedium-headers.patch
 RUN git apply /tmp/libmedium-headers.patch
 
