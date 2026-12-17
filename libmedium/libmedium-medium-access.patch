@@ -21,7 +21,7 @@ index 5099983..32733db 100644
      println!("cargo:rerun-if-changed=src/schema2.graphql,templates/main.css");
  }
 diff --git a/src/data.rs b/src/data.rs
-index e840249..1fa22d4 100644
+index e840249..5d40b00 100644
 --- a/src/data.rs
 +++ b/src/data.rs
 @@ -17,8 +17,8 @@
@@ -35,7 +35,7 @@ index e840249..1fa22d4 100644
  use reqwest::Client;
  use serde::{Deserialize, Serialize};
  use sha256::digest;
-@@ -51,6 +51,54 @@ pub type PostResp = get_post::GetPostPost;
+@@ -51,6 +51,53 @@ pub type PostResp = get_post::GetPostPost;
  
  pub type AppData = web::Data<Data>;
  
@@ -43,10 +43,9 @@ index e840249..1fa22d4 100644
 +/// with a 403 HTML challenge whatever headers are sent (measured 2026-12-16:
 +/// UA + Accept-Language passes with curl and fails with reqwest and with
 +/// python-urllib). Shelling out to curl borrows the fingerprint that passes.
-+fn curl_graphql(url: &str, query: &str, variables: &impl Serialize) -> String {
++fn curl_graphql(url: &str, body: &str) -> String {
 +    use std::io::Write;
 +
-+    let body = serde_json::json!({ "query": query, "variables": variables });
 +    let mut child = std::process::Command::new("curl")
 +        .args([
 +            "-sS",
@@ -70,7 +69,7 @@ index e840249..1fa22d4 100644
 +        .stdin
 +        .take()
 +        .unwrap()
-+        .write_all(body.to_string().as_bytes())
++        .write_all(body.as_bytes())
 +        .unwrap();
 +    let out = child.wait_with_output().unwrap();
 +    if !out.status.success() {
@@ -90,7 +89,7 @@ index e840249..1fa22d4 100644
  impl PostResp {
      pub fn get_subtitle(&self) -> &str {
          self.preview_content.as_ref().unwrap().subtitle.as_str()
-@@ -106,7 +154,28 @@ impl Data {
+@@ -106,7 +153,28 @@ impl Data {
          let posts = cache.open_tree("posts").unwrap();
          let gists = cache.open_tree("gists").unwrap();
          let res = Self {
@@ -120,13 +119,14 @@ index e840249..1fa22d4 100644
              cache,
              posts,
              gists,
-@@ -152,9 +221,12 @@ impl Data {
+@@ -152,9 +220,13 @@ impl Data {
                  let vars = get_post::Variables { id: id.to_owned() };
                  const URL: &str = "https://medium.com/_/graphql";
  
 -                let res = post_graphql::<GetPost, _>(&self.client, URL, vars)
-+                let query = GetPost::QUERY;
-+                let res = web::block(move || curl_graphql(URL, query, &vars))
++                let query = GetPost::build_query(vars);
++                let query = serde_json::to_string(&query).unwrap();
++                let res = web::block(move || curl_graphql(URL, &query))
                      .await
                      .unwrap();
 +                let res: GraphQLResponse<get_post::ResponseData> =
@@ -134,13 +134,14 @@ index e840249..1fa22d4 100644
                  let res = res.data.expect("missing response data").post.unwrap();
                  self.posts
                      .insert(id, bincode::serialize(&res).unwrap())
-@@ -177,9 +249,12 @@ impl Data {
+@@ -177,9 +249,13 @@ impl Data {
                  let vars = get_post_light::Variables { id: id.to_owned() };
                  const URL: &str = "https://medium.com/_/graphql";
  
 -                let res = post_graphql::<GetPostLight, _>(&self.client, URL, vars)
-+                let query = GetPostLight::QUERY;
-+                let res = web::block(move || curl_graphql(URL, query, &vars))
++                let query = GetPostLight::build_query(vars);
++                let query = serde_json::to_string(&query).unwrap();
++                let res = web::block(move || curl_graphql(URL, &query))
                      .await
                      .unwrap();
 +                let res: GraphQLResponse<get_post_light::ResponseData> =
