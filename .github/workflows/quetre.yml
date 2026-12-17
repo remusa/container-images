@@ -1,0 +1,113 @@
+name: quetre
+
+# Upstream has no official image and its release tags are stale (last tag
+# v8.0.0, 2024-04; main HEAD 2025-11-06), so the change signal is main's HEAD
+# commit. The image tag is that commit's short sha, and the tag's existence is
+# the "already built" test.
+
+on:
+  schedule:
+    - cron: "23 5 * * 1" # Mondays 05:23 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the commit tag already exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: quetre
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.up.outputs.sha }}
+      tag: ${{ steps.up.outputs.tag }}
+      exists: ${{ steps.check.outputs.exists }}
+    steps:
+      - name: Resolve upstream main
+        id: up
+        run: |
+          set -euo pipefail
+          # ls-remote instead of the REST API: anonymous api.github.com is 60
+          # requests/hour per IP and the runner pool shares IPs, so the API
+          # failure mode is an unrelated-looking rate limit.
+          sha=$(git ls-remote https://github.com/zyachel/quetre refs/heads/main | awk '{print $1}')
+          [ -n "$sha" ] || { echo "no sha for upstream main; refusing to guess a tag"; exit 1; }
+          tag=${sha:0:12}
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "upstream main: $sha (tag $tag)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Is this commit already published?
+        id: check
+        run: |
+          set -euo pipefail
+          tag="${{ steps.up.outputs.tag }}"
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://ghcr.io/v2/remusa/quetre/manifests/$tag")
+          echo "manifest lookup for tag $tag: HTTP $code"
+          if [ "$code" = "200" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: resolve
+    # github.event.inputs.force is a string in both event shapes, so compare to 'true'.
+    if: needs.resolve.outputs.exists != 'true' || github.event.inputs.force == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: quetre
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            QUETRE_REF=${{ needs.resolve.outputs.sha }}
+          tags: |
+            ghcr.io/remusa/quetre:${{ needs.resolve.outputs.tag }}
+            ghcr.io/remusa/quetre:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            quetre.commit=${{ needs.resolve.outputs.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Record the digest to pin
+        run: |
+          {
+            echo "### quetre built"
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| upstream commit | \`${{ needs.resolve.outputs.sha }}\` |"
+            echo "| commit tag | \`${{ needs.resolve.outputs.tag }}\` |"
+            echo "| **image digest** | \`${{ steps.build.outputs.digest }}\` |"
+            echo ""
+            echo "Pin in Nix:"
+            echo ""
+            echo '```nix'
+            echo "image = \"ghcr.io/remusa/quetre@${{ steps.build.outputs.digest }}\";"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
