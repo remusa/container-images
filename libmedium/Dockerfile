@@ -48,11 +48,14 @@ ENV RUSTONIG_SYSTEM_LIBONIG=1
 
 RUN cargo build --release --locked
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
+# Trixie, not bookworm, for curl: Cloudflare's challenge also fingerprints the
+# curl build. Measured 2026-12-16 on minerva: bookworm's curl 7.88 (OpenSSL
+# 3.0) gets 403, trixie's curl 8.14 (OpenSSL 3.5) gets 200 for the same request.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl libssl3 libzstd1 libonig5 \
+      ca-certificates curl libssl3t64 libzstd1 libonig5 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /src/target/release/libmedium /usr/local/bin/libmedium
