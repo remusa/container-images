@@ -1,0 +1,56 @@
+# libmedium (privacy-focused Medium front-end proxy), built from upstream's
+# source with a local patch.
+#
+# Why this image exists: upstream does publish a Docker Hub image, but it is
+# this same unpatched code. medium.com answers its bare reqwest client with a
+# Cloudflare 403 HTML challenge, which the app unwraps as GraphQL JSON and
+# panics on ("expected value, line: 1 column: 1") -- every post page 502s, the
+# front page works because it fetches nothing. Measured 2026-12-16: no headers
+# 403, browser UA alone 403, UA + Accept-Language 200. The patch adds those
+# default headers, and lets build.rs take the revision from the environment.
+#
+# LIBMEDIUM_REF is the upstream commit sha, deliberately a fixed pin: upstream
+# has one branch, and the breakage is tracked but unfixed (issues #47, #79).
+# Bump it by hand when a fix lands, then re-test a post page.
+
+ARG RUST_IMAGE=rust:1-slim-bookworm
+
+FROM ${RUST_IMAGE} AS build
+
+ARG LIBMEDIUM_REF=a22e4ab8b367679521371efe4129084113ab04d9
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      git ca-certificates pkg-config \
+      libssl-dev libzstd-dev libonig-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+RUN git clone https://git.batsense.net/realaravinth/libmedium . \
+ && git checkout --detach "${LIBMEDIUM_REF}"
+
+COPY libmedium-headers.patch /tmp/libmedium-headers.patch
+RUN git apply /tmp/libmedium-headers.patch
+
+# Embedded in /api/v1/meta/build by build.rs (see the patch).
+ENV LIBMEDIUM_GIT_HASH=${LIBMEDIUM_REF}
+# onig_sys prefers its bundled copy unless told a system one exists.
+ENV RUSTONIG_SYSTEM_LIBONIG=1
+
+RUN cargo build --release --locked
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates libssl3 libzstd1 libonig5 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /src/target/release/libmedium /usr/local/bin/libmedium
+
+# Reads /etc/libmedium/config.toml; the sled cache falls back to a temp dir,
+# which is why the deployment mounts no data volume.
+EXPOSE 7000
+
+CMD ["libmedium"]
