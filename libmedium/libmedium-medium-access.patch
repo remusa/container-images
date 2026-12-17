@@ -1,0 +1,214 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 66c2260..16a8602 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -34,7 +34,7 @@ dependencies = [
+  "brotli",
+  "bytes",
+  "bytestring",
+- "derive_more 2.1.1",
++ "derive_more",
+  "encoding_rs",
+  "flate2",
+  "foldhash 0.2.0",
+@@ -151,7 +151,7 @@ dependencies = [
+  "bytestring",
+  "cfg-if",
+  "cookie",
+- "derive_more 2.1.1",
++ "derive_more",
+  "encoding_rs",
+  "foldhash 0.2.0",
+  "futures-core",
+@@ -469,12 +469,6 @@ dependencies = [
+  "tiny-keccak",
+ ]
+ 
+-[[package]]
+-name = "convert_case"
+-version = "0.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
+-
+ [[package]]
+ name = "convert_case"
+ version = "0.6.0"
+@@ -596,19 +590,6 @@ dependencies = [
+  "powerfmt",
+ ]
+ 
+-[[package]]
+-name = "derive_more"
+-version = "0.99.20"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6edb4b64a43d977b8e99788fe3a04d483834fba1215a7e02caa415b626497f7f"
+-dependencies = [
+- "convert_case 0.4.0",
+- "proc-macro2",
+- "quote",
+- "rustc_version",
+- "syn 2.0.87",
+-]
+-
+ [[package]]
+ name = "derive_more"
+ version = "2.1.1"
+@@ -1396,7 +1377,7 @@ dependencies = [
+  "bincode",
+  "chrono",
+  "config",
+- "derive_more 0.99.20",
++ "derive_more",
+  "futures",
+  "graphql_client",
+  "lazy_static",
+diff --git a/build.rs b/build.rs
+index 5099983..32733db 100644
+--- a/build.rs
++++ b/build.rs
+@@ -14,14 +14,10 @@
+  * You should have received a copy of the GNU Affero General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+  */
+-use std::process::Command;
+-
+ fn main() {
+-    let output = Command::new("git")
+-        .args(["rev-parse", "HEAD"])
+-        .output()
+-        .expect("error in git command, is git installed?");
+-    let git_hash = String::from_utf8(output.stdout).unwrap();
++    // The revision is supplied by the build (nix: no .git in the source tree;
++    // container: a pinned checkout), so do not ask git for it.
++    let git_hash = std::env::var("LIBMEDIUM_GIT_HASH").unwrap_or_default();
+     println!("cargo:rustc-env=GIT_HASH={}", git_hash);
+     println!("cargo:rerun-if-changed=src/schema2.graphql,templates/main.css");
+ }
+diff --git a/src/data.rs b/src/data.rs
+index e840249..1fa22d4 100644
+--- a/src/data.rs
++++ b/src/data.rs
+@@ -17,8 +17,8 @@
+ use std::path::Path;
+ 
+ use actix_web::web;
+-use graphql_client::{reqwest::post_graphql, GraphQLQuery};
+-use reqwest::header::USER_AGENT;
++use graphql_client::GraphQLQuery;
++use reqwest::header::{ACCEPT_LANGUAGE, USER_AGENT};
+ use reqwest::Client;
+ use serde::{Deserialize, Serialize};
+ use sha256::digest;
+@@ -51,6 +51,54 @@ pub type PostResp = get_post::GetPostPost;
+ 
+ pub type AppData = web::Data<Data>;
+ 
++/// medium.com is behind Cloudflare, which answers reqwest's TLS fingerprint
++/// with a 403 HTML challenge whatever headers are sent (measured 2026-12-16:
++/// UA + Accept-Language passes with curl and fails with reqwest and with
++/// python-urllib). Shelling out to curl borrows the fingerprint that passes.
++fn curl_graphql(url: &str, query: &str, variables: &impl Serialize) -> String {
++    use std::io::Write;
++
++    let body = serde_json::json!({ "query": query, "variables": variables });
++    let mut child = std::process::Command::new("curl")
++        .args([
++            "-sS",
++            "-X",
++            "POST",
++            url,
++            "-A",
++            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
++            "-H",
++            "Accept-Language: en-US,en;q=0.9",
++            "-H",
++            "Content-Type: application/json",
++            "--data-binary",
++            "@-",
++        ])
++        .stdin(std::process::Stdio::piped())
++        .stdout(std::process::Stdio::piped())
++        .spawn()
++        .expect("libmedium requires curl to reach medium.com");
++    child
++        .stdin
++        .take()
++        .unwrap()
++        .write_all(body.to_string().as_bytes())
++        .unwrap();
++    let out = child.wait_with_output().unwrap();
++    if !out.status.success() {
++        panic!(
++            "curl to {url} failed: {}",
++            String::from_utf8_lossy(&out.stderr)
++        );
++    }
++    String::from_utf8(out.stdout).unwrap()
++}
++
++#[derive(Deserialize)]
++struct GraphQLResponse<T> {
++    data: Option<T>,
++}
++
+ impl PostResp {
+     pub fn get_subtitle(&self) -> &str {
+         self.preview_content.as_ref().unwrap().subtitle.as_str()
+@@ -106,7 +154,28 @@ impl Data {
+         let posts = cache.open_tree("posts").unwrap();
+         let gists = cache.open_tree("gists").unwrap();
+         let res = Self {
+-            client: Client::new(),
++            // medium.com is behind Cloudflare, which answers a bare reqwest
++            // client with a 403 HTML challenge instead of GraphQL JSON -- the
++            // json decode then panics on `expected value, line: 1 column: 1`.
++            // Measured 2026-12-16: no headers 403, browser UA alone 403,
++            // UA + Accept-Language 200.
++            client: Client::builder()
++                .default_headers({
++                    let mut headers = reqwest::header::HeaderMap::new();
++                    headers.insert(
++                        USER_AGENT,
++                        reqwest::header::HeaderValue::from_static(
++                            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
++                        ),
++                    );
++                    headers.insert(
++                        ACCEPT_LANGUAGE,
++                        reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
++                    );
++                    headers
++                })
++                .build()
++                .unwrap(),
+             cache,
+             posts,
+             gists,
+@@ -152,9 +221,12 @@ impl Data {
+                 let vars = get_post::Variables { id: id.to_owned() };
+                 const URL: &str = "https://medium.com/_/graphql";
+ 
+-                let res = post_graphql::<GetPost, _>(&self.client, URL, vars)
++                let query = GetPost::QUERY;
++                let res = web::block(move || curl_graphql(URL, query, &vars))
+                     .await
+                     .unwrap();
++                let res: GraphQLResponse<get_post::ResponseData> =
++                    serde_json::from_str(&res).expect("medium graphql: invalid JSON");
+                 let res = res.data.expect("missing response data").post.unwrap();
+                 self.posts
+                     .insert(id, bincode::serialize(&res).unwrap())
+@@ -177,9 +249,12 @@ impl Data {
+                 let vars = get_post_light::Variables { id: id.to_owned() };
+                 const URL: &str = "https://medium.com/_/graphql";
+ 
+-                let res = post_graphql::<GetPostLight, _>(&self.client, URL, vars)
++                let query = GetPostLight::QUERY;
++                let res = web::block(move || curl_graphql(URL, query, &vars))
+                     .await
+                     .unwrap();
++                let res: GraphQLResponse<get_post_light::ResponseData> =
++                    serde_json::from_str(&res).expect("medium graphql: invalid JSON");
+                 if res.data.is_none() {
+                     None
+                 } else {

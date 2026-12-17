@@ -15,7 +15,7 @@ image is the same unpatched code that 502s on every post page.
 | `ghcr.io/remusa/grayjay` | Grayjay Desktop in server mode. Upstream ships an unversioned zip with no version or checksum endpoint; the zip's HTTP ETag is the only change signal. | <https://grayjay.app/> |
 | `ghcr.io/remusa/manga-translator-shim` | A REST endpoint layered on `zyddnys/manga-image-translator` for the library viewer's translate button. Upstream's image only speaks an internal pickled-executor API. | <https://github.com/zyddnys/manga-image-translator> |
 | `ghcr.io/remusa/quetre` | Quetre, the libre Quora front-end, run on minerva. Upstream publishes no image; release tags stop at v8.0.0 (2024-04), so the image is tagged by `main` HEAD commit. | <https://github.com/zyachel/quetre> |
-| `ghcr.io/remusa/libmedium` | LibMedium, the Medium front-end proxy, run on minerva. Upstream's Docker Hub image is unpatched: medium.com's Cloudflare challenge makes every post page 502, so this builds a pinned revision with a header patch. | <https://git.batsense.net/realaravinth/libmedium> |
+| `ghcr.io/remusa/libmedium` | LibMedium, the Medium front-end proxy, run on minerva. Upstream's Docker Hub image is unpatched and cannot reach medium.com through Cloudflare any more (every post page 502s), so this builds a pinned revision with a patch that fetches via curl. | <https://git.batsense.net/realaravinth/libmedium> |
 
 All four are **published public** on GHCR on purpose: the guests that pull them
 run no sops and hold no registry credentials, so an anonymous pull is the whole

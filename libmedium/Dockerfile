@@ -2,12 +2,14 @@
 # source with a local patch.
 #
 # Why this image exists: upstream does publish a Docker Hub image, but it is
-# this same unpatched code. medium.com answers its bare reqwest client with a
-# Cloudflare 403 HTML challenge, which the app unwraps as GraphQL JSON and
-# panics on ("expected value, line: 1 column: 1") -- every post page 502s, the
-# front page works because it fetches nothing. Measured 2026-12-16: no headers
-# 403, browser UA alone 403, UA + Accept-Language 200. The patch adds those
-# default headers, and lets build.rs take the revision from the environment.
+# this same unpatched code, and it cannot reach medium.com any more. medium.com
+# sits behind Cloudflare, which answers reqwest's TLS fingerprint with a 403
+# HTML challenge whatever headers are sent -- the app unwraps that as GraphQL
+# JSON and panics ("expected value, line: 1 column: 1"), so every post page
+# 502s while the front page works (it fetches nothing). Measured 2026-12-16:
+# the same request passes with curl and fails with reqwest and python-urllib,
+# so the patch shells out to curl for the GraphQL fetches (and lets build.rs
+# take the revision from the environment).
 #
 # LIBMEDIUM_REF is the upstream commit sha, deliberately a fixed pin: upstream
 # has one branch, and the breakage is tracked but unfixed (issues #47, #79).
@@ -36,8 +38,8 @@ RUN git clone https://git.batsense.net/realaravinth/libmedium . \
 # (`cargo update --workspace`, nothing else changed).
 COPY Cargo.lock /src/Cargo.lock
 
-COPY libmedium-headers.patch /tmp/libmedium-headers.patch
-RUN git apply /tmp/libmedium-headers.patch
+COPY libmedium-medium-access.patch /tmp/libmedium-medium-access.patch
+RUN git apply /tmp/libmedium-medium-access.patch
 
 # Embedded in /api/v1/meta/build by build.rs (see the patch).
 ENV LIBMEDIUM_GIT_HASH=${LIBMEDIUM_REF}
@@ -50,7 +52,7 @@ FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates libssl3 libzstd1 libonig5 \
+      ca-certificates curl libssl3 libzstd1 libonig5 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /src/target/release/libmedium /usr/local/bin/libmedium
